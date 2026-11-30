@@ -752,15 +752,34 @@ def inject_header():
         header.className = 'sidebar-header';
         header.style.cssText = [
             'position: fixed; top: 0; left: 0; width: 100%; height: 32px;',
-            'background: #1f1f1f; border-bottom: 1px solid #333333;',
+            'background: #1a1b1e; border-bottom: 1px solid #2b2d31;',
             'display: flex; align-items: center; justify-content: space-between;',
-            'padding: 0 8px; z-index: 2147483647; user-select: none;',
+            'padding: 0 10px; z-index: 2147483647; user-select: none;',
             'font-family: "Segoe UI", Arial, sans-serif; font-size: 12px;',
             'color: #e8eaed; box-sizing: border-box; cursor: default;',
         ].join(' ');
 
-        var left = document.createElement('div');
-        left.style.cssText = 'display: flex; align-items: center; gap: 6px; pointer-events: none;';
+        var left = document.createElement('button');
+        left.type = 'button';
+        left.className = 'sidebar-btn';
+        left.title = 'New AI Mode Chat';
+        left.style.cssText = [
+            'display: inline-flex; align-items: center; gap: 6px;',
+            'background: transparent; border: 1px solid transparent;',
+            'border-radius: 6px; padding: 3px 7px; margin: 0 0 0 -4px;',
+            'cursor: pointer; transition: background 0.15s ease, border-color 0.15s ease;',
+        ].join(' ');
+        left.addEventListener('mouseenter', function () {
+            left.style.background = '#2d2e30';
+            left.style.borderColor = '#3c4043';
+        });
+        left.addEventListener('mouseleave', function () {
+            left.style.background = 'transparent';
+            left.style.borderColor = 'transparent';
+        });
+        left.addEventListener('click', function () {
+            window.pywebview.api.goto_home();
+        });
 
         var badge = document.createElement('span');
         badge.textContent = '\u2726';
@@ -768,13 +787,13 @@ def inject_header():
 
         var title = document.createElement('span');
         title.textContent = 'Google AI Mode';
-        title.style.cssText = 'font-weight: 600; color: #ffffff; letter-spacing: 0.2px;';
+        title.style.cssText = 'font-weight: 600; color: #e8eaed; letter-spacing: 0.2px; font-size: 12px;';
 
         left.appendChild(badge);
         left.appendChild(title);
 
         var controls = document.createElement('div');
-        controls.style.cssText = 'display: flex; align-items: center; gap: 4px;';
+        controls.style.cssText = 'display: flex; align-items: center; gap: 6px;';
 
         function makeBtn(symbol, titleAttr) {
             var b = document.createElement('button');
@@ -782,10 +801,11 @@ def inject_header():
             b.className = 'sidebar-btn';
             b.title = titleAttr;
             b.style.cssText = [
-                'width: 22px; height: 22px; background: #2d2e30; border: 1px solid #3c4043;',
-                'border-radius: 4px; display: inline-flex; align-items: center;',
+                'width: 24px; height: 22px; background: #2d2e30; border: 1px solid #3c4043;',
+                'border-radius: 6px; display: inline-flex; align-items: center;',
                 'justify-content: center; cursor: pointer; padding: 0; margin: 0;',
                 'color: #e8eaed; font-size: 12px; line-height: 1;',
+                'transition: background 0.15s ease;',
             ].join(' ');
             var span = document.createElement('span');
             span.textContent = symbol;
@@ -795,19 +815,16 @@ def inject_header():
             return b;
         }
 
-        var backBtn = makeBtn('\u2190', 'Back');
-        var reloadBtn = makeBtn('\u21bb', 'Reload Page');
-        var homeBtn = makeBtn('\u2726', 'New AI Mode Chat');
-
         var pinBtn = document.createElement('button');
         pinBtn.type = 'button';
         pinBtn.className = 'sidebar-btn';
         pinBtn.style.cssText = [
             'height: 22px; background: #2d2e30; border: 1px solid #3c4043;',
             'border-radius: 11px; display: inline-flex; align-items: center;',
-            'justify-content: center; gap: 4px; cursor: pointer; padding: 0 8px;',
+            'justify-content: center; gap: 4px; cursor: pointer; padding: 0 9px;',
             'margin: 0; color: #bdc1c6; font-size: 11px; font-weight: 500;',
             'line-height: 1; white-space: nowrap;',
+            'transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;',
         ].join(' ');
         var pinIcon = document.createElement('span');
         var pinLabel = document.createElement('span');
@@ -831,14 +848,9 @@ def inject_header():
             window.pywebview.api.get_pin_state().then(applyPinVisual).catch(function () {});
         }
         var settingsBtn = makeBtn('\u2699', 'Sidebar Settings');
-        var hideBtn = makeBtn('\u2014', 'Hide Sidebar (Alt + Space)');
 
-        controls.appendChild(backBtn);
-        controls.appendChild(reloadBtn);
-        controls.appendChild(homeBtn);
         controls.appendChild(pinBtn);
         controls.appendChild(settingsBtn);
-        controls.appendChild(hideBtn);
 
         header.appendChild(left);
         header.appendChild(controls);
@@ -847,18 +859,6 @@ def inject_header():
         document.documentElement.style.paddingTop = '32px';
         document.documentElement.style.boxSizing = 'border-box';
 
-        backBtn.addEventListener('click', function () {
-            window.pywebview.api.go_back();
-        });
-        reloadBtn.addEventListener('click', function () {
-            window.pywebview.api.reload_page();
-        });
-        homeBtn.addEventListener('click', function () {
-            window.pywebview.api.goto_home();
-        });
-        hideBtn.addEventListener('click', function () {
-            window.pywebview.api.hide_sidebar();
-        });
         settingsBtn.addEventListener('click', function () {
             toggleSettingsDrawer();
         });
