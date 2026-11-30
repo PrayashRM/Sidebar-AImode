@@ -94,6 +94,7 @@ USER_AGENT = (
 _window = None
 _tray_icon = None
 _hwnd = None
+_instance_mutex = None
 _hk_thread_id = None
 _is_visible = True
 _is_pinned = True
@@ -684,6 +685,12 @@ def quit_app():
     if _window is not None:
         try:
             _window.destroy()
+        except Exception:
+            pass
+
+    if platform.system() == "Windows" and _instance_mutex:
+        try:
+            ctypes.windll.kernel32.CloseHandle(_instance_mutex)
         except Exception:
             pass
 
@@ -1366,8 +1373,36 @@ def _on_window_ready():
         time.sleep(0.05)
 
 
+def _acquire_single_instance():
+    """Ensure only one sidebar instance runs; focus existing window if already open."""
+    global _instance_mutex
+    if platform.system() != "Windows":
+        return True
+    try:
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        mutex = kernel32.CreateMutexW(None, False, "Local\\GoogleAI_Sidebar_SingleInstance")
+        ERROR_ALREADY_EXISTS = 183
+        if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+            if mutex:
+                kernel32.CloseHandle(mutex)
+            hwnd = user32.FindWindowW(None, APP_TITLE)
+            if hwnd:
+                user32.ShowWindow(hwnd, SW_SHOW)
+                user32.SetForegroundWindow(hwnd)
+            return False
+        _instance_mutex = mutex
+    except Exception:
+        pass
+    return True
+
+
 def main():
     global _window, _tray_icon, _is_visible
+
+    if not _acquire_single_instance():
+        print("[Sidebar] Already running; focused existing instance.")
+        return
 
     _enable_dpi_awareness()
     STORAGE_PATH.mkdir(parents=True, exist_ok=True)
