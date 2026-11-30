@@ -891,6 +891,35 @@ def inject_header():
             return row;
         }
 
+        function mkSegmented(key, options) {
+            var group = mkEl('div', 'display: inline-flex; background: #2d2e30; border: 1px solid #3c4043; border-radius: 6px; padding: 2px; gap: 2px;');
+            var currentVal = options[0][0];
+            var btns = [];
+            function updateActive(val) {
+                currentVal = val;
+                btns.forEach(function (item) {
+                    var active = item.val === currentVal;
+                    item.btn.style.background = active ? '#8ab4f8' : 'transparent';
+                    item.btn.style.color = active ? '#1a1b1e' : '#bdc1c6';
+                    item.btn.style.fontWeight = active ? '600' : '500';
+                });
+            }
+            options.forEach(function (opt) {
+                var b = mkEl('button', 'border: none; border-radius: 4px; padding: 4px 12px; font-size: 12px; cursor: pointer;', opt[1]);
+                b.type = 'button';
+                b.addEventListener('click', function () { updateActive(opt[0]); });
+                group.appendChild(b);
+                btns.push({ val: opt[0], btn: b });
+            });
+            updateActive(currentVal);
+            fieldInputs[key] = {
+                type: 'segmented',
+                get: function () { return currentVal; },
+                set: function (v) { updateActive(String(v)); },
+            };
+            return group;
+        }
+
         function mkSelect(key, options) {
             var sel = mkEl('select', 'background: #2d2e30; color: #e8eaed; border: 1px solid #3c4043; border-radius: 4px; padding: 3px 6px; font-size: 12px;');
             options.forEach(function (opt) {
@@ -943,6 +972,8 @@ def inject_header():
                 var f = fieldInputs[k];
                 if (f.type === 'checked') {
                     f.el.checked = Boolean(cfg[k]);
+                } else if (f.type === 'segmented') {
+                    f.set(cfg[k] !== undefined ? cfg[k] : 'left');
                 } else if (f.type === 'range') {
                     f.el.value = String(cfg[k]);
                     f.valLbl.textContent = String(cfg[k]) + f.unit;
@@ -958,6 +989,8 @@ def inject_header():
                 var f = fieldInputs[k];
                 if (f.type === 'checked') {
                     data[k] = f.el.checked;
+                } else if (f.type === 'segmented') {
+                    data[k] = f.get();
                 } else if (f.type === 'range') {
                     data[k] = Number(f.el.value);
                 } else {
@@ -986,7 +1019,7 @@ def inject_header():
             var body = mkEl('div', 'flex: 1; overflow-y: auto; padding: 12px 14px;');
 
             var s1 = mkSection('Position & Size');
-            s1.appendChild(mkRow('Dock Side', mkSelect('dock_side', [['left', 'Left Edge'], ['right', 'Right Edge']])));
+            s1.appendChild(mkRow('Sidebar & Trigger Side', mkSegmented('dock_side', [['left', 'Left'], ['right', 'Right']])));
             s1.appendChild(mkRow('Sidebar Width', mkRange('sidebar_width', 320, 600, 10, 'px')));
             body.appendChild(s1);
 
