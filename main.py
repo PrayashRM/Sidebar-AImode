@@ -78,7 +78,9 @@ WS_EX_APPWINDOW = 0x00040000
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
+SWP_ASYNCWINDOWPOS = 0x4000
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -258,7 +260,7 @@ def save_settings(new_data, apply_live=True):
             updated["dock_side"] != prev.get("dock_side")
             or updated["sidebar_width"] != prev.get("sidebar_width")
         ):
-            snap_to_edge()
+            threading.Timer(0.05, snap_to_edge).start()
         if (
             updated["toggle_hotkey"] != prev.get("toggle_hotkey")
             or updated["pin_hotkey"] != prev.get("pin_hotkey")
@@ -612,10 +614,26 @@ def go_back():
 
 
 def snap_to_edge():
-    """Re-dock the sidebar to the configured edge of the primary monitor."""
+    """Re-dock the sidebar to the configured edge without blocking the UI thread."""
     if _window is None or _quitting:
         return
     x, y, w, h = get_sidebar_geometry()
+    hwnd = _get_hwnd()
+    if platform.system() == "Windows" and hwnd:
+        try:
+            scale = _get_dpi_scale()
+            ctypes.windll.user32.SetWindowPos(
+                hwnd,
+                0,
+                int(round(x * scale)),
+                int(round(y * scale)),
+                int(round(w * scale)),
+                int(round(h * scale)),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            )
+            return
+        except Exception:
+            pass
     try:
         _window.resize(w, h)
         _window.move(x, y)
