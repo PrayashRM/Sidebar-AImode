@@ -2,7 +2,14 @@
 REM Run script for Google AI Sidebar
 REM Usage: Double-click or run from command line
 
+setlocal
 set SCRIPT_DIR=%~dp0
+
+if exist "%SCRIPT_DIR%.venv\Scripts\python.exe" (
+    set PYTHON_EXE=%SCRIPT_DIR%.venv\Scripts\python.exe
+) else (
+    set PYTHON_EXE=python
+)
 
 echo Starting Google AI Sidebar...
 echo Press Alt+Space to toggle visibility
@@ -10,9 +17,8 @@ echo Right-click tray icon for menu options
 echo.
 
 cd /d "%SCRIPT_DIR%"
-python main.py
+"%PYTHON_EXE%" main.py
 
-REM If python fails, show error
 if errorlevel 1 (
     echo.
     echo ============================================

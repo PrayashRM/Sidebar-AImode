@@ -12,6 +12,12 @@ set SCRIPT_DIR=%~dp0
 set DIST_DIR=%SCRIPT_DIR%dist
 set BUILD_DIR=%SCRIPT_DIR%build
 
+if exist "%SCRIPT_DIR%.venv\Scripts\python.exe" (
+    set PYTHON_EXE=%SCRIPT_DIR%.venv\Scripts\python.exe
+) else (
+    set PYTHON_EXE=python
+)
+
 REM Parse arguments
 set BUILD_MODE=release
 set CLEAN_BUILD=0
@@ -43,35 +49,39 @@ echo ============================================
 echo Google AI Sidebar - Build Script
 echo ============================================
 echo Build mode: %BUILD_MODE%
+echo Python: %PYTHON_EXE%
 echo.
 
-REM Change to script directory
 cd /d "%SCRIPT_DIR%"
 
-REM Clean build cache if requested
 if "%CLEAN_BUILD%"=="1" (
     echo Cleaning build cache...
     if exist build rmdir /s /q build
     if exist dist rmdir /s /q dist
-    if exist google_ai_sidebar.spec del /q google_ai_sidebar.spec
     if exist __pycache__ rmdir /s /q __pycache__
     if exist *.pyc del /q *.pyc
     echo Clean complete.
     echo.
 )
 
-REM Check dependencies
 echo Checking dependencies...
-python -c "import pywebview" 2>nul
+"%PYTHON_EXE%" -c "import webview" 2>nul
 if errorlevel 1 (
     echo Error: pywebview not installed
     echo Run: pip install -r requirements.txt
     goto error
 )
 
-python -c "import pystrich" 2>nul
+"%PYTHON_EXE%" -c "import pystray" 2>nul
 if errorlevel 1 (
-    echo Error: pystrich not installed
+    echo Error: pystray not installed
+    echo Run: pip install -r requirements.txt
+    goto error
+)
+
+"%PYTHON_EXE%" -c "import PyInstaller" 2>nul
+if errorlevel 1 (
+    echo Error: pyinstaller not installed
     echo Run: pip install -r requirements.txt
     goto error
 )
@@ -79,16 +89,15 @@ if errorlevel 1 (
 echo Dependencies OK.
 echo.
 
-REM Build the executable
 echo Building executable...
 echo.
 
 if "%BUILD_MODE%"=="debug" (
     echo [Debug build with console window]
-    pyinstaller --console --onefile main.py
+    "%PYTHON_EXE%" -m PyInstaller --console --onefile --name GoogleAI_Sidebar --hidden-import pystray._win32 --hidden-import pystray._util --collect-submodules pystray main.py
 ) else (
     echo [Release build - no console window]
-    pyinstaller --noconsole --onefile main.py
+    "%PYTHON_EXE%" -m PyInstaller --noconfirm GoogleAI_Sidebar.spec
 )
 
 if errorlevel 1 (
