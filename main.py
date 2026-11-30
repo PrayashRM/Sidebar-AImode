@@ -6,7 +6,9 @@ Toggled globally with Alt + Space via native Win32 RegisterHotKey.
 """
 
 import ctypes
+import json
 import platform
+import sys
 import threading
 import time
 from pathlib import Path
@@ -16,6 +18,7 @@ import webview
 from PIL import Image, ImageDraw
 
 if platform.system() == "Windows":
+    import winreg
     from ctypes import wintypes
 
 # ---------------------------------------------------------------------------
@@ -25,25 +28,46 @@ APP_TITLE = "Google AI Mode"
 GOOGLE_AI_URL = "https://www.google.com/search?udm=50"
 STORAGE_PATH = Path.home() / ".google_ai_sidebar"
 LAST_URL_FILE = STORAGE_PATH / "last_url.txt"
-SIDEBAR_WIDTH_LOGICAL = 420
+SETTINGS_FILE = STORAGE_PATH / "settings.json"
+STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_REG_NAME = "GoogleAI_Sidebar"
+
 HOTKEY_ID = 1
 HOTKEY_PIN_ID = 2
 HOTKEY_DEBOUNCE_SEC = 0.2
-AUTO_HIDE_DELAY_SEC = 0.4
 OPEN_GRACE_SEC = 1.2
-EDGE_TRIGGER_LOGICAL_PX = 3
-EDGE_HOVER_DELAY_SEC = 0.09
 EDGE_VERTICAL_TOP_RATIO = 0.20
 EDGE_VERTICAL_BOTTOM_RATIO = 0.80
 HIDE_COOLDOWN_SEC = 0.6
 
+DEFAULT_SETTINGS = {
+    "dock_side": "left",
+    "sidebar_width": 420,
+    "auto_hide_enabled": True,
+    "edge_zone": "middle",
+    "edge_trigger_px": 3,
+    "hover_open_delay_ms": 90,
+    "leave_hide_delay_ms": 400,
+    "pause_while_focused": True,
+    "toggle_hotkey": "alt+space",
+    "pin_hotkey": "alt+p",
+    "start_minimized": False,
+    "launch_on_startup": False,
+    "resume_last_chat": True,
+    "home_url": GOOGLE_AI_URL,
+}
+
 # Win32 constants
 MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
 VK_SPACE = 0x20
 VK_P = 0x50
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
+WM_APP_RELOAD_HOTKEYS = 0x8001
 SW_SHOW = 5
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
@@ -73,6 +97,7 @@ _is_visible = True
 _is_pinned = True
 _auto_hide_enabled = True
 _is_dragging = False
+_settings_open = False
 _cursor_entered = False
 _sidebar_interacted = False
 _shown_at = time.monotonic()
@@ -81,6 +106,176 @@ _quitting = False
 _last_hotkey_ts = 0.0
 _last_pin_hotkey_ts = 0.0
 _state_lock = threading.Lock()
+_settings = dict(DEFAULT_SETTINGS)
+
+
+# ---------------------------------------------------------------------------
+# Settings persistence, validation, and Windows startup
+# ---------------------------------------------------------------------------
+def _clamp_int(value, low, high, fallback):
+    try:
+        return max(low, min(high, int(value)))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _sanitize_settings(raw):
+    """Merge raw dict with DEFAULT_SETTINGS and clamp all values safely."""
+    merged = dict(DEFAULT_SETTINGS)
+    if isinstance(raw, dict):
+        merged.update(raw)
+
+    merged["dock_side"] = "right" if str(merged.get("dock_side")).lower() == "right" else "left"
+    merged["sidebar_width"] = _clamp_int(merged.get("sidebar_width"), 320, 600, 420)
+    merged["auto_hide_enabled"] = bool(merged.get("auto_hide_enabled", True))
+    merged["edge_zone"] = "full" if str(merged.get("edge_zone")).lower() == "full" else "middle"
+    merged["edge_trigger_px"] = _clamp_int(merged.get("edge_trigger_px"), 2, 10, 3)
+    merged["hover_open_delay_ms"] = _clamp_int(merged.get("hover_open_delay_ms"), 30, 300, 90)
+    merged["leave_hide_delay_ms"] = _clamp_int(merged.get("leave_hide_delay_ms"), 150, 1000, 400)
+    merged["pause_while_focused"] = bool(merged.get("pause_while_focused", True))
+
+    toggle_hk = str(merged.get("toggle_hotkey") or "alt+space").strip().lower()
+    pin_hk = str(merged.get("pin_hotkey") or "alt+p").strip().lower()
+    merged["toggle_hotkey"] = toggle_hk if _parse_hotkey(toggle_hk) else "alt+space"
+    merged["pin_hotkey"] = pin_hk if _parse_hotkey(pin_hk) else "alt+p"
+
+    merged["start_minimized"] = bool(merged.get("start_minimized", False))
+    merged["launch_on_startup"] = bool(merged.get("launch_on_startup", False))
+    merged["resume_last_chat"] = bool(merged.get("resume_last_chat", True))
+
+    home_url = str(merged.get("home_url") or GOOGLE_AI_URL).strip()
+    if not home_url.startswith(("https://", "http://")):
+        home_url = GOOGLE_AI_URL
+    merged["home_url"] = home_url
+    return merged
+
+
+def _parse_hotkey(spec):
+    """Parse 'alt+space' or 'ctrl+shift+p' into (modifiers, vk_code), or None."""
+    if not spec or not isinstance(spec, str):
+        return None
+    parts = [p.strip().lower() for p in spec.split("+") if p.strip()]
+    if not parts:
+        return None
+
+    mods = MOD_NOREPEAT
+    key_token = None
+    mod_map = {
+        "alt": MOD_ALT,
+        "ctrl": MOD_CONTROL,
+        "control": MOD_CONTROL,
+        "shift": MOD_SHIFT,
+        "win": MOD_WIN,
+    }
+    for part in parts:
+        if part in mod_map:
+            mods |= mod_map[part]
+        elif key_token is None:
+            key_token = part
+        else:
+            return None
+
+    if not key_token or mods == MOD_NOREPEAT:
+        return None
+
+    special_vk = {
+        "space": 0x20,
+        "tab": 0x09,
+        "enter": 0x0D,
+        "esc": 0x1B,
+        "escape": 0x1B,
+        "grave": 0xC0,
+        "`": 0xC0,
+    }
+    if key_token in special_vk:
+        return mods, special_vk[key_token]
+    if len(key_token) == 1 and ("a" <= key_token <= "z" or "0" <= key_token <= "9"):
+        return mods, ord(key_token.upper())
+    if key_token.startswith("f") and key_token[1:].isdigit():
+        num = int(key_token[1:])
+        if 1 <= num <= 12:
+            return mods, 0x70 + (num - 1)
+    return None
+
+
+def _sync_windows_startup(enabled):
+    """Add or remove the Windows HKCU Run entry for Launch on Startup."""
+    if platform.system() != "Windows":
+        return
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                if getattr(sys, "frozen", False):
+                    cmd = f'"{sys.executable}"'
+                else:
+                    exe = Path(sys.executable)
+                    pythonw = exe.with_name("pythonw.exe")
+                    runner = pythonw if pythonw.exists() else exe
+                    cmd = f'"{runner}" "{Path(__file__).resolve()}"'
+                winreg.SetValueEx(key, STARTUP_REG_NAME, 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(key, STARTUP_REG_NAME)
+                except FileNotFoundError:
+                    pass
+    except Exception:
+        pass
+
+
+def load_settings():
+    """Load settings from disk (falling back to defaults)."""
+    global _settings, _auto_hide_enabled
+    raw = {}
+    try:
+        if SETTINGS_FILE.exists():
+            raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        raw = {}
+    _settings = _sanitize_settings(raw)
+    _auto_hide_enabled = _settings["auto_hide_enabled"]
+    return dict(_settings)
+
+
+def save_settings(new_data, apply_live=True):
+    """Validate, persist, and apply settings live."""
+    global _settings, _auto_hide_enabled
+    prev = dict(_settings)
+    updated = _sanitize_settings(new_data)
+    _settings = updated
+    _auto_hide_enabled = updated["auto_hide_enabled"]
+
+    try:
+        STORAGE_PATH.mkdir(parents=True, exist_ok=True)
+        SETTINGS_FILE.write_text(json.dumps(updated, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+    _sync_windows_startup(updated["launch_on_startup"])
+
+    if apply_live and _window is not None and not _quitting:
+        _sync_pin_button_ui(not _auto_hide_enabled)
+        if (
+            updated["dock_side"] != prev.get("dock_side")
+            or updated["sidebar_width"] != prev.get("sidebar_width")
+        ):
+            snap_to_edge()
+        if (
+            updated["toggle_hotkey"] != prev.get("toggle_hotkey")
+            or updated["pin_hotkey"] != prev.get("pin_hotkey")
+        ):
+            if platform.system() == "Windows" and _hk_thread_id:
+                try:
+                    ctypes.windll.user32.PostThreadMessageW(
+                        _hk_thread_id, WM_APP_RELOAD_HOTKEYS, 0, 0
+                    )
+                except Exception:
+                    pass
+    return dict(_settings)
+
+
+def reset_settings():
+    """Restore all settings to defaults and apply immediately."""
+    return save_settings(dict(DEFAULT_SETTINGS), apply_live=True)
 
 
 # ---------------------------------------------------------------------------
@@ -110,12 +305,14 @@ def _get_dpi_scale():
 
 
 def get_sidebar_geometry():
-    """Return logical (x, y, width, height) for the left-edge sidebar.
+    """Return logical (x, y, width, height) for the configured dock side.
 
     pywebview 6.x on Windows expects logical (96-DPI) coordinates and
     multiplies them by the monitor DPI scale internally.
     """
     scale = _get_dpi_scale()
+    target_w = int(_settings.get("sidebar_width", 420))
+    dock_side = _settings.get("dock_side", "left")
 
     if platform.system() == "Windows":
         try:
@@ -125,10 +322,11 @@ def get_sidebar_geometry():
             if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
                 work_left = rect.left / scale
                 work_top = rect.top / scale
+                work_right = rect.right / scale
                 work_width = (rect.right - rect.left) / scale
                 work_height = (rect.bottom - rect.top) / scale
-                sidebar_w = min(SIDEBAR_WIDTH_LOGICAL, max(320, int(work_width * 0.45)))
-                x = int(round(work_left))
+                sidebar_w = min(target_w, max(320, int(work_width * 0.45)))
+                x = int(round(work_right - sidebar_w)) if dock_side == "right" else int(round(work_left))
                 y = int(round(work_top))
                 return x, y, int(sidebar_w), int(round(work_height))
         except Exception:
@@ -139,13 +337,16 @@ def get_sidebar_geometry():
 
     monitors = get_monitors()
     if not monitors:
-        return 0, 0, SIDEBAR_WIDTH_LOGICAL, 720
+        return 0, 0, target_w, 720
 
     primary = next((m for m in monitors if getattr(m, "is_primary", False)), monitors[0])
     work_width = primary.width / scale
     work_height = primary.height / scale
-    sidebar_w = min(SIDEBAR_WIDTH_LOGICAL, max(320, int(work_width * 0.45)))
-    x = int(round(primary.x / scale))
+    sidebar_w = min(target_w, max(320, int(work_width * 0.45)))
+    if dock_side == "right":
+        x = int(round((primary.x + primary.width) / scale - sidebar_w))
+    else:
+        x = int(round(primary.x / scale))
     y = int(round(primary.y / scale))
     return x, y, int(sidebar_w), int(round(work_height))
 
@@ -242,7 +443,10 @@ def create_tray_image():
 # Chat URL / session memory helpers
 # ---------------------------------------------------------------------------
 def _load_initial_url():
-    """Restore the last active Google AI Mode URL if available."""
+    """Restore the last active Google AI Mode URL if enabled and available."""
+    home_url = _settings.get("home_url", GOOGLE_AI_URL)
+    if not _settings.get("resume_last_chat", True):
+        return home_url
     try:
         if LAST_URL_FILE.exists():
             saved = LAST_URL_FILE.read_text(encoding="utf-8").strip()
@@ -250,7 +454,7 @@ def _load_initial_url():
                 return saved
     except Exception:
         pass
-    return GOOGLE_AI_URL
+    return home_url
 
 
 def _save_current_url():
@@ -381,10 +585,10 @@ def _on_pin_hotkey():
 
 
 def goto_home():
-    """Navigate back to Google AI Mode."""
+    """Navigate back to configured Home / Google AI Mode URL."""
     if _window is not None and not _quitting:
         try:
-            _window.load_url(GOOGLE_AI_URL)
+            _window.load_url(_settings.get("home_url", GOOGLE_AI_URL))
         except Exception:
             pass
 
@@ -407,8 +611,8 @@ def go_back():
             pass
 
 
-def snap_left():
-    """Re-dock the sidebar to the left edge of the primary monitor."""
+def snap_to_edge():
+    """Re-dock the sidebar to the configured edge of the primary monitor."""
     if _window is None or _quitting:
         return
     x, y, w, h = get_sidebar_geometry()
@@ -417,6 +621,11 @@ def snap_left():
         _window.move(x, y)
     except Exception:
         pass
+
+
+def snap_left():
+    """Alias for snap_to_edge()."""
+    snap_to_edge()
 
 
 def toggle_pin():
@@ -501,7 +710,23 @@ class SidebarAPI:
         go_back()
 
     def snap_left(self):
-        snap_left()
+        snap_to_edge()
+
+    def snap_to_edge(self):
+        snap_to_edge()
+
+    def get_settings(self):
+        return dict(_settings)
+
+    def save_settings(self, data):
+        return save_settings(data, apply_live=True)
+
+    def reset_settings(self):
+        return reset_settings()
+
+    def set_settings_open(self, is_open):
+        global _settings_open
+        _settings_open = bool(is_open)
 
     def set_dragging(self, dragging):
         global _is_dragging
@@ -609,12 +834,14 @@ def inject_header():
         if (window.pywebview && window.pywebview.api && window.pywebview.api.get_pin_state) {
             window.pywebview.api.get_pin_state().then(applyPinVisual).catch(function () {});
         }
+        var settingsBtn = makeBtn('\u2699', 'Sidebar Settings');
         var hideBtn = makeBtn('\u2014', 'Hide Sidebar (Alt + Space)');
 
         controls.appendChild(backBtn);
         controls.appendChild(reloadBtn);
         controls.appendChild(homeBtn);
         controls.appendChild(pinBtn);
+        controls.appendChild(settingsBtn);
         controls.appendChild(hideBtn);
 
         header.appendChild(left);
@@ -636,6 +863,212 @@ def inject_header():
         hideBtn.addEventListener('click', function () {
             window.pywebview.api.hide_sidebar();
         });
+        settingsBtn.addEventListener('click', function () {
+            toggleSettingsDrawer();
+        });
+
+        // ---- In-Sidebar Settings Drawer (Trusted-Types safe, zero innerHTML) ----
+        var drawer = null;
+        var fieldInputs = {};
+
+        function mkEl(tag, css, text) {
+            var el = document.createElement(tag);
+            if (css) el.style.cssText = css;
+            if (text !== undefined) el.textContent = text;
+            return el;
+        }
+
+        function mkSection(titleText) {
+            var sec = mkEl('div', 'margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid #2d2e30;');
+            sec.appendChild(mkEl('div', 'font-size: 11px; font-weight: 600; color: #8ab4f8; text-transform: uppercase; letter-spacing: 0.6px; margin-bottom: 8px;', titleText));
+            return sec;
+        }
+
+        function mkRow(labelText, controlEl) {
+            var row = mkEl('div', 'display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px;');
+            row.appendChild(mkEl('span', 'font-size: 12px; color: #e8eaed; flex: 1;', labelText));
+            row.appendChild(controlEl);
+            return row;
+        }
+
+        function mkSelect(key, options) {
+            var sel = mkEl('select', 'background: #2d2e30; color: #e8eaed; border: 1px solid #3c4043; border-radius: 4px; padding: 3px 6px; font-size: 12px;');
+            options.forEach(function (opt) {
+                var o = document.createElement('option');
+                o.value = opt[0];
+                o.textContent = opt[1];
+                sel.appendChild(o);
+            });
+            fieldInputs[key] = { type: 'value', el: sel };
+            return sel;
+        }
+
+        function mkToggle(key) {
+            var chk = document.createElement('input');
+            chk.type = 'checkbox';
+            chk.style.cssText = 'width: 15px; height: 15px; accent-color: #8ab4f8; cursor: pointer;';
+            fieldInputs[key] = { type: 'checked', el: chk };
+            return chk;
+        }
+
+        function mkRange(key, min, max, step, unit) {
+            var wrap = mkEl('div', 'display: flex; align-items: center; gap: 6px;');
+            var inp = document.createElement('input');
+            inp.type = 'range';
+            inp.min = String(min);
+            inp.max = String(max);
+            inp.step = String(step);
+            inp.style.cssText = 'width: 96px; accent-color: #8ab4f8; cursor: pointer;';
+            var valLbl = mkEl('span', 'font-size: 11px; color: #9aa0a6; min-width: 44px; text-align: right;', '');
+            inp.addEventListener('input', function () {
+                valLbl.textContent = inp.value + unit;
+            });
+            wrap.appendChild(inp);
+            wrap.appendChild(valLbl);
+            fieldInputs[key] = { type: 'range', el: inp, valLbl: valLbl, unit: unit };
+            return wrap;
+        }
+
+        function mkText(key, placeholder) {
+            var inp = document.createElement('input');
+            inp.type = 'text';
+            inp.placeholder = placeholder || '';
+            inp.style.cssText = 'width: 150px; background: #2d2e30; color: #e8eaed; border: 1px solid #3c4043; border-radius: 4px; padding: 3px 6px; font-size: 11px;';
+            fieldInputs[key] = { type: 'value', el: inp };
+            return inp;
+        }
+
+        function populateForm(cfg) {
+            Object.keys(fieldInputs).forEach(function (k) {
+                var f = fieldInputs[k];
+                if (f.type === 'checked') {
+                    f.el.checked = Boolean(cfg[k]);
+                } else if (f.type === 'range') {
+                    f.el.value = String(cfg[k]);
+                    f.valLbl.textContent = String(cfg[k]) + f.unit;
+                } else {
+                    f.el.value = cfg[k] !== undefined ? String(cfg[k]) : '';
+                }
+            });
+        }
+
+        function collectForm() {
+            var data = {};
+            Object.keys(fieldInputs).forEach(function (k) {
+                var f = fieldInputs[k];
+                if (f.type === 'checked') {
+                    data[k] = f.el.checked;
+                } else if (f.type === 'range') {
+                    data[k] = Number(f.el.value);
+                } else {
+                    data[k] = f.el.value;
+                }
+            });
+            return data;
+        }
+
+        function ensureDrawer() {
+            if (drawer && document.body.contains(drawer)) return drawer;
+            drawer = mkEl('div', [
+                'position: fixed; top: 32px; left: 0; right: 0; bottom: 0;',
+                'background: #1a1b1e; color: #e8eaed; z-index: 2147483646;',
+                'display: none; flex-direction: column; font-family: "Segoe UI", Arial, sans-serif;',
+            ].join(' '));
+            drawer.id = 'google-ai-sidebar-settings';
+
+            var topRow = mkEl('div', 'display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid #2d2e30;');
+            topRow.appendChild(mkEl('span', 'font-size: 13px; font-weight: 600; color: #ffffff;', 'Sidebar Settings'));
+            var closeX = mkEl('button', 'background: transparent; border: none; color: #9aa0a6; font-size: 15px; cursor: pointer; padding: 2px 6px;', '\u2715');
+            closeX.type = 'button';
+            closeX.addEventListener('click', function () { toggleSettingsDrawer(false); });
+            topRow.appendChild(closeX);
+
+            var body = mkEl('div', 'flex: 1; overflow-y: auto; padding: 12px 14px;');
+
+            var s1 = mkSection('Position & Size');
+            s1.appendChild(mkRow('Dock Side', mkSelect('dock_side', [['left', 'Left Edge'], ['right', 'Right Edge']])));
+            s1.appendChild(mkRow('Sidebar Width', mkRange('sidebar_width', 320, 600, 10, 'px')));
+            body.appendChild(s1);
+
+            var s2 = mkSection('Edge Hover & Auto-Hide');
+            s2.appendChild(mkRow('Edge Auto-Show / Hide', mkToggle('auto_hide_enabled')));
+            s2.appendChild(mkRow('Trigger Zone', mkSelect('edge_zone', [['middle', 'Middle (20%-80%)'], ['full', 'Full Height']])));
+            s2.appendChild(mkRow('Edge Trigger Width', mkRange('edge_trigger_px', 2, 10, 1, 'px')));
+            s2.appendChild(mkRow('Hover Open Delay', mkRange('hover_open_delay_ms', 30, 300, 10, 'ms')));
+            s2.appendChild(mkRow('Leave Hide Delay', mkRange('leave_hide_delay_ms', 150, 1000, 50, 'ms')));
+            s2.appendChild(mkRow('Pause While Typing', mkToggle('pause_while_focused')));
+            body.appendChild(s2);
+
+            var s3 = mkSection('Shortcuts & Startup');
+            s3.appendChild(mkRow('Toggle Shortcut', mkText('toggle_hotkey', 'alt+space')));
+            s3.appendChild(mkRow('Keep Open Shortcut', mkText('pin_hotkey', 'alt+p')));
+            s3.appendChild(mkRow('Start Minimized', mkToggle('start_minimized')));
+            s3.appendChild(mkRow('Launch on Startup', mkToggle('launch_on_startup')));
+            body.appendChild(s3);
+
+            var s4 = mkSection('Session & Memory');
+            s4.style.borderBottom = 'none';
+            s4.appendChild(mkRow('Resume Last Chat', mkToggle('resume_last_chat')));
+            s4.appendChild(mkRow('Home / AI URL', mkText('home_url', 'https://www.google.com/search?udm=50')));
+            body.appendChild(s4);
+
+            var footer = mkEl('div', 'display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border-top: 1px solid #2d2e30; background: #1f2024;');
+            var resetBtn = mkEl('button', 'background: #2d2e30; color: #f28b82; border: 1px solid #5f3838; border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer;', 'Reset Defaults');
+            resetBtn.type = 'button';
+
+            var rightBtns = mkEl('div', 'display: flex; gap: 6px;');
+            var cancelBtn = mkEl('button', 'background: #2d2e30; color: #e8eaed; border: 1px solid #3c4043; border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer;', 'Close');
+            cancelBtn.type = 'button';
+            var saveBtn = mkEl('button', 'background: #8ab4f8; color: #1a1b1e; border: none; border-radius: 6px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;', 'Save & Apply');
+            saveBtn.type = 'button';
+
+            resetBtn.addEventListener('click', async function () {
+                try {
+                    var defaults = await window.pywebview.api.reset_settings();
+                    populateForm(defaults);
+                } catch (_) {}
+            });
+            cancelBtn.addEventListener('click', function () {
+                toggleSettingsDrawer(false);
+            });
+            saveBtn.addEventListener('click', async function () {
+                try {
+                    var saved = await window.pywebview.api.save_settings(collectForm());
+                    populateForm(saved);
+                    toggleSettingsDrawer(false);
+                } catch (_) {}
+            });
+
+            rightBtns.appendChild(cancelBtn);
+            rightBtns.appendChild(saveBtn);
+            footer.appendChild(resetBtn);
+            footer.appendChild(rightBtns);
+
+            drawer.appendChild(topRow);
+            drawer.appendChild(body);
+            drawer.appendChild(footer);
+            document.body.appendChild(drawer);
+            return drawer;
+        }
+
+        async function toggleSettingsDrawer(forceState) {
+            var d = ensureDrawer();
+            var isOpen = d.style.display === 'flex';
+            var nextOpen = typeof forceState === 'boolean' ? forceState : !isOpen;
+            if (nextOpen) {
+                try {
+                    var cfg = await window.pywebview.api.get_settings();
+                    populateForm(cfg);
+                } catch (_) {}
+                d.style.display = 'flex';
+            } else {
+                d.style.display = 'none';
+            }
+            if (window.pywebview && window.pywebview.api && window.pywebview.api.set_settings_open) {
+                window.pywebview.api.set_settings_open(nextOpen);
+            }
+        }
+        window.__sidebarOpenSettings = toggleSettingsDrawer;
         pinBtn.addEventListener('click', async function () {
             try {
                 var keepOpen = await window.pywebview.api.toggle_pin();
@@ -756,8 +1189,25 @@ def _get_work_area_rect(user32):
     return None
 
 
+def open_settings_panel():
+    """Show the sidebar and open the in-app Settings drawer."""
+    if not _is_visible:
+        show_sidebar(by_hover=False)
+
+    def _open():
+        try:
+            if _window is not None and not _quitting:
+                _window.evaluate_js(
+                    "window.__sidebarOpenSettings && window.__sidebarOpenSettings(true);"
+                )
+        except Exception:
+            pass
+
+    threading.Thread(target=_open, daemon=True).start()
+
+
 def cursor_monitor_loop():
-    """Show sidebar when cursor touches the left edge middle band; hide on leave."""
+    """Show sidebar when cursor touches configured edge; hide on leave."""
     global _cursor_entered, _is_visible
     if platform.system() != "Windows":
         return
@@ -767,10 +1217,9 @@ def cursor_monitor_loop():
     rect = wintypes.RECT()
     outside_since = None
     edge_since = None
-    edge_px = max(3, int(round(EDGE_TRIGGER_LOGICAL_PX * _get_dpi_scale())))
 
     while not _quitting:
-        if not _auto_hide_enabled or _is_dragging:
+        if not _auto_hide_enabled or _is_dragging or _settings_open:
             outside_since = None
             edge_since = None
             time.sleep(0.12)
@@ -793,8 +1242,15 @@ def cursor_monitor_loop():
                 _is_visible = actually_visible
 
         now = time.monotonic()
+        scale = _get_dpi_scale()
+        edge_px = max(2, int(round(_settings.get("edge_trigger_px", 3) * scale)))
+        hover_delay = _settings.get("hover_open_delay_ms", 90) / 1000.0
+        leave_delay = _settings.get("leave_hide_delay_ms", 400) / 1000.0
+        dock_side = _settings.get("dock_side", "left")
+        edge_zone = _settings.get("edge_zone", "middle")
+        pause_focused = _settings.get("pause_while_focused", True)
 
-        # When hidden: touching the left edge (middle 20%-80% band) brings it back
+        # When hidden: touching the configured edge brings it back
         if not _is_visible:
             outside_since = None
             if now - _hidden_at < HIDE_COOLDOWN_SEC:
@@ -804,21 +1260,27 @@ def cursor_monitor_loop():
 
             work = _get_work_area_rect(user32)
             if work:
-                w_left, w_top, _w_right, w_bottom = work
+                w_left, w_top, w_right, w_bottom = work
                 work_h = w_bottom - w_top
-                band_top = w_top + int(round(work_h * EDGE_VERTICAL_TOP_RATIO))
-                band_bottom = w_top + int(round(work_h * EDGE_VERTICAL_BOTTOM_RATIO))
-                at_left_edge = (
-                    (w_left <= pt.x <= w_left + edge_px)
-                    and (band_top <= pt.y <= band_bottom)
-                )
-            else:
-                at_left_edge = False
+                if edge_zone == "full":
+                    band_top = w_top
+                    band_bottom = w_bottom + 120
+                else:
+                    band_top = w_top + int(round(work_h * EDGE_VERTICAL_TOP_RATIO))
+                    band_bottom = w_top + int(round(work_h * EDGE_VERTICAL_BOTTOM_RATIO))
 
-            if at_left_edge:
+                if dock_side == "right":
+                    x_hit = w_right - edge_px <= pt.x <= w_right
+                else:
+                    x_hit = w_left <= pt.x <= w_left + edge_px
+                at_edge = x_hit and (band_top <= pt.y <= band_bottom)
+            else:
+                at_edge = False
+
+            if at_edge:
                 if edge_since is None:
                     edge_since = now
-                elif now - edge_since >= EDGE_HOVER_DELAY_SEC:
+                elif now - edge_since >= hover_delay:
                     edge_since = None
                     show_sidebar(by_hover=True)
             else:
@@ -827,7 +1289,7 @@ def cursor_monitor_loop():
             time.sleep(0.03)
             continue
 
-        # When visible: leaving sidebar bounds for AUTO_HIDE_DELAY_SEC hides it
+        # When visible: leaving sidebar bounds for leave_delay hides it
         edge_since = None
         if not hwnd:
             time.sleep(0.12)
@@ -849,8 +1311,7 @@ def cursor_monitor_loop():
         if inside:
             _cursor_entered = True
             outside_since = None
-        elif is_focused and _sidebar_interacted:
-            # Pause auto-hide while the user is actively focused/typing inside
+        elif pause_focused and is_focused and _sidebar_interacted:
             outside_since = None
         else:
             can_auto_hide = _cursor_entered or (
@@ -859,7 +1320,7 @@ def cursor_monitor_loop():
             if can_auto_hide:
                 if outside_since is None:
                     outside_since = now
-                elif now - outside_since >= AUTO_HIDE_DELAY_SEC:
+                elif now - outside_since >= leave_delay:
                     outside_since = None
                     hide_sidebar()
             else:
@@ -879,16 +1340,24 @@ def hotkey_listener():
     user32 = ctypes.windll.user32
     _hk_thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
 
-    reg_toggle = bool(user32.RegisterHotKey(None, HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE))
-    reg_pin = bool(user32.RegisterHotKey(None, HOTKEY_PIN_ID, MOD_ALT | MOD_NOREPEAT, VK_P))
+    def _register_all():
+        t_parsed = _parse_hotkey(_settings.get("toggle_hotkey", "alt+space")) or (MOD_ALT | MOD_NOREPEAT, VK_SPACE)
+        p_parsed = _parse_hotkey(_settings.get("pin_hotkey", "alt+p")) or (MOD_ALT | MOD_NOREPEAT, VK_P)
+        ok_t = bool(user32.RegisterHotKey(None, HOTKEY_ID, t_parsed[0], t_parsed[1]))
+        ok_p = bool(user32.RegisterHotKey(None, HOTKEY_PIN_ID, p_parsed[0], p_parsed[1]))
+        return ok_t, ok_p
 
+    def _unregister_all():
+        user32.UnregisterHotKey(None, HOTKEY_ID)
+        user32.UnregisterHotKey(None, HOTKEY_PIN_ID)
+
+    reg_toggle, _ = _register_all()
     if not reg_toggle:
         try:
             import keyboard
 
-            keyboard.add_hotkey("alt+space", _on_hotkey, suppress=False)
-            if not reg_pin:
-                keyboard.add_hotkey("alt+p", _on_pin_hotkey, suppress=False)
+            keyboard.add_hotkey(_settings.get("toggle_hotkey", "alt+space"), _on_hotkey, suppress=False)
+            keyboard.add_hotkey(_settings.get("pin_hotkey", "alt+p"), _on_pin_hotkey, suppress=False)
             keyboard.wait()
         except Exception as exc:
             print("[Hotkey] Error:", exc)
@@ -905,10 +1374,11 @@ def hotkey_listener():
                     _on_hotkey()
                 elif msg.wParam == HOTKEY_PIN_ID:
                     _on_pin_hotkey()
+            elif msg.message == WM_APP_RELOAD_HOTKEYS:
+                _unregister_all()
+                _register_all()
     finally:
-        user32.UnregisterHotKey(None, HOTKEY_ID)
-        if reg_pin:
-            user32.UnregisterHotKey(None, HOTKEY_PIN_ID)
+        _unregister_all()
 
 
 # ---------------------------------------------------------------------------
@@ -924,26 +1394,31 @@ def _on_window_ready():
 
 
 def main():
-    global _window, _tray_icon
+    global _window, _tray_icon, _is_visible
 
     _enable_dpi_awareness()
     STORAGE_PATH.mkdir(parents=True, exist_ok=True)
+    load_settings()
+
+    start_hidden = bool(_settings.get("start_minimized", False))
+    _is_visible = not start_hidden
 
     x, y, w, h = get_sidebar_geometry()
 
     menu = pystray.Menu(
         pystray.MenuItem(
-            "Toggle Sidebar (Alt + Space)",
+            "Toggle Sidebar",
             lambda _icon, _item: toggle_sidebar(),
             default=True,
         ),
         pystray.MenuItem(
-            "Auto-Show / Hide at Left Edge",
+            "Auto-Show / Hide at Edge",
             lambda _icon, _item: toggle_auto_hide(),
             checked=lambda _item: _auto_hide_enabled,
         ),
         pystray.MenuItem("New AI Mode Chat", lambda _icon, _item: goto_home()),
-        pystray.MenuItem("Snap to Left Edge", lambda _icon, _item: snap_left()),
+        pystray.MenuItem("Snap to Dock Edge", lambda _icon, _item: snap_to_edge()),
+        pystray.MenuItem("Settings...", lambda _icon, _item: open_settings_panel()),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Quit", lambda _icon, _item: quit_app()),
     )
@@ -963,6 +1438,7 @@ def main():
         x=x,
         y=y,
         resizable=False,
+        hidden=start_hidden,
         frameless=True,
         easy_drag=False,
         on_top=True,
