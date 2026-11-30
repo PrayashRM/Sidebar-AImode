@@ -44,6 +44,13 @@ SW_SHOW = 5
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWCP_ROUND = 2
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_FRAMECHANGED = 0x0020
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -154,12 +161,29 @@ def _get_hwnd():
 
 
 def _apply_native_window_style():
-    """Apply Windows 11 dark mode and rounded corners to the frameless window."""
+    """Apply Windows 11 dark mode, rounded corners, and hide from taskbar."""
     if platform.system() != "Windows":
         return
     hwnd = _get_hwnd()
     if not hwnd:
         return
+    try:
+        user32 = ctypes.windll.user32
+        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        new_style = (ex_style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+        if new_style != ex_style:
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+            user32.SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            )
+    except Exception:
+        pass
     try:
         dwmapi = ctypes.windll.dwmapi
         dark = ctypes.c_int(1)
@@ -260,6 +284,7 @@ def show_sidebar():
 
     try:
         _window.show()
+        _apply_native_window_style()
         _focus_window_win32()
     except Exception:
         pass
@@ -772,6 +797,15 @@ def hotkey_listener():
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+def _on_window_ready():
+    """Run right after the WebView2 window is created to hide it from taskbar."""
+    for _ in range(20):
+        if _get_hwnd():
+            _apply_native_window_style()
+            return
+        time.sleep(0.05)
+
+
 def main():
     global _window, _tray_icon
 
@@ -831,6 +865,7 @@ def main():
 
     try:
         webview.start(
+            func=_on_window_ready,
             gui="edgechromium",
             private_mode=False,
             storage_path=str(STORAGE_PATH / "webdata"),
