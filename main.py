@@ -28,11 +28,11 @@ LAST_URL_FILE = STORAGE_PATH / "last_url.txt"
 SIDEBAR_WIDTH_LOGICAL = 420
 HOTKEY_ID = 1
 HOTKEY_DEBOUNCE_SEC = 0.2
-AUTO_HIDE_DELAY_SEC = 0.35
-OPEN_GRACE_SEC = 1.0
-EDGE_TRIGGER_PX = 8
-EDGE_HOVER_DELAY_SEC = 0.08
-HIDE_COOLDOWN_SEC = 0.7
+AUTO_HIDE_DELAY_SEC = 0.4
+OPEN_GRACE_SEC = 1.2
+EDGE_TRIGGER_LOGICAL_PX = 10
+EDGE_HOVER_DELAY_SEC = 0.03
+HIDE_COOLDOWN_SEC = 0.6
 
 # Win32 constants
 MOD_ALT = 0x0001
@@ -207,19 +207,9 @@ def _focus_window_win32():
         return
     try:
         user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        fg_hwnd = user32.GetForegroundWindow()
-        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
-        cur_tid = kernel32.GetCurrentThreadId()
-
-        if fg_tid and fg_tid != cur_tid:
-            user32.AttachThreadInput(cur_tid, fg_tid, True)
-            user32.ShowWindow(hwnd, SW_SHOW)
-            user32.SetForegroundWindow(hwnd)
-            user32.AttachThreadInput(cur_tid, fg_tid, False)
-        else:
-            user32.ShowWindow(hwnd, SW_SHOW)
-            user32.SetForegroundWindow(hwnd)
+        user32.ShowWindow(hwnd, SW_SHOW)
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
     except Exception:
         pass
 
@@ -284,6 +274,7 @@ def show_sidebar():
 
     try:
         _window.show()
+        _shown_at = time.monotonic()
         _apply_native_window_style()
         _focus_window_win32()
     except Exception:
@@ -299,11 +290,12 @@ def hide_sidebar():
         _is_visible = False
         _hidden_at = time.monotonic()
 
-    _save_current_url()
     try:
         _window.hide()
+        _hidden_at = time.monotonic()
     except Exception:
         pass
+    threading.Thread(target=_save_current_url, daemon=True).start()
 
 
 def toggle_sidebar():
@@ -665,7 +657,7 @@ def _get_work_area_rect(user32):
 
 def cursor_monitor_loop():
     """Show sidebar when cursor touches the right edge; hide when cursor leaves."""
-    global _cursor_entered
+    global _cursor_entered, _is_visible
     if platform.system() != "Windows":
         return
 
@@ -674,38 +666,49 @@ def cursor_monitor_loop():
     rect = wintypes.RECT()
     outside_since = None
     edge_since = None
+    edge_px = max(8, int(round(EDGE_TRIGGER_LOGICAL_PX * _get_dpi_scale())))
 
     while not _quitting:
         if not _auto_hide_enabled or _is_dragging:
             outside_since = None
             edge_since = None
-            time.sleep(0.15)
+            time.sleep(0.12)
             continue
 
         try:
             got_pt = user32.GetCursorPos(ctypes.byref(pt))
         except Exception:
-            time.sleep(0.15)
+            time.sleep(0.12)
             continue
 
         if not got_pt:
-            time.sleep(0.15)
+            time.sleep(0.12)
             continue
+
+        hwnd = _get_hwnd()
+        if hwnd:
+            actually_visible = bool(user32.IsWindowVisible(hwnd))
+            if actually_visible != _is_visible:
+                _is_visible = actually_visible
 
         now = time.monotonic()
 
-        # When hidden: touching the right edge of the screen brings it back
+        # When hidden: touching the right edge of the primary monitor brings it back
         if not _is_visible:
             outside_since = None
             if now - _hidden_at < HIDE_COOLDOWN_SEC:
                 edge_since = None
-                time.sleep(0.08)
+                time.sleep(0.05)
                 continue
 
             work = _get_work_area_rect(user32)
             if work:
-                _, w_top, w_right, w_bottom = work
-                at_right_edge = (pt.x >= w_right - EDGE_TRIGGER_PX) and (w_top <= pt.y <= w_bottom)
+                w_left, w_top, w_right, w_bottom = work
+                # Allow full vertical span along the right edge (including near taskbar)
+                at_right_edge = (
+                    (w_right - edge_px <= pt.x <= w_right)
+                    and (w_top <= pt.y <= w_bottom + 120)
+                )
             else:
                 at_right_edge = False
 
@@ -718,24 +721,23 @@ def cursor_monitor_loop():
             else:
                 edge_since = None
 
-            time.sleep(0.06)
+            time.sleep(0.03)
             continue
 
         # When visible: leaving sidebar bounds for AUTO_HIDE_DELAY_SEC hides it
         edge_since = None
-        hwnd = _get_hwnd()
         if not hwnd:
-            time.sleep(0.15)
+            time.sleep(0.12)
             continue
 
         try:
             got_rect = user32.GetWindowRect(hwnd, ctypes.byref(rect))
         except Exception:
-            time.sleep(0.15)
+            time.sleep(0.12)
             continue
 
-        if not got_rect:
-            time.sleep(0.15)
+        if not got_rect or (rect.right - rect.left) <= 0:
+            time.sleep(0.12)
             continue
 
         inside = (rect.left <= pt.x <= rect.right) and (rect.top <= pt.y <= rect.bottom)
@@ -757,7 +759,7 @@ def cursor_monitor_loop():
             else:
                 outside_since = None
 
-        time.sleep(0.08)
+        time.sleep(0.06)
 
 
 # ---------------------------------------------------------------------------
