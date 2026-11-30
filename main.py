@@ -369,19 +369,18 @@ def snap_right():
 
 
 def toggle_pin():
-    """Toggle always-on-top."""
-    global _is_pinned
+    """Toggle 'Keep Open' mode (pauses edge auto-hide while pinned).
+
+    Uses thread-safe state instead of pywebview's window.on_top setter,
+    which accesses WinForms Control.TopMost cross-thread and can crash.
+    """
+    global _auto_hide_enabled
     with _state_lock:
         if _window is None or _quitting:
             return False
-        _is_pinned = not _is_pinned
-        pinned = _is_pinned
-
-    try:
-        _window.on_top = pinned
-    except Exception:
-        pass
-    return pinned
+        _auto_hide_enabled = not _auto_hide_enabled
+        keep_open = not _auto_hide_enabled
+    return keep_open
 
 
 def quit_app():
@@ -437,6 +436,9 @@ class SidebarAPI:
 
     def toggle_pin(self):
         return toggle_pin()
+
+    def get_pin_state(self):
+        return not _auto_hide_enabled
 
     def goto_home(self):
         goto_home()
@@ -520,7 +522,17 @@ def inject_header():
         var backBtn = makeBtn('\u2190', 'Back');
         var reloadBtn = makeBtn('\u21bb', 'Reload Page');
         var homeBtn = makeBtn('\u2726', 'New AI Mode Chat');
-        var pinBtn = makeBtn('\uD83D\uDCCC', 'Toggle Always on Top');
+        var pinBtn = makeBtn('\uD83D\uDCCD', 'Keep Open (Pin)');
+        pinBtn.style.opacity = '0.7';
+        function applyPinVisual(keepOpen) {
+            pinBtn.firstChild.textContent = keepOpen ? '\uD83D\uDCCC' : '\uD83D\uDCCD';
+            pinBtn.title = keepOpen ? 'Pinned Open (Click to Auto-Hide)' : 'Keep Open (Pin)';
+            pinBtn.style.opacity = keepOpen ? '1' : '0.7';
+            pinBtn.style.borderColor = keepOpen ? '#8ab4f8' : '#3c4043';
+        }
+        if (window.pywebview && window.pywebview.api && window.pywebview.api.get_pin_state) {
+            window.pywebview.api.get_pin_state().then(applyPinVisual).catch(function () {});
+        }
         var hideBtn = makeBtn('\u2014', 'Hide Sidebar (Alt + Space)');
 
         controls.appendChild(backBtn);
@@ -549,9 +561,10 @@ def inject_header():
             window.pywebview.api.hide_sidebar();
         });
         pinBtn.addEventListener('click', async function () {
-            var pinned = await window.pywebview.api.toggle_pin();
-            pinBtn.firstChild.textContent = pinned ? '\uD83D\uDCCC' : '\uD83D\uDCCD';
-            pinBtn.style.opacity = pinned ? '1' : '0.6';
+            try {
+                var keepOpen = await window.pywebview.api.toggle_pin();
+                applyPinVisual(keepOpen);
+            } catch (_) {}
         });
 
         header.addEventListener('dblclick', function (e) {
