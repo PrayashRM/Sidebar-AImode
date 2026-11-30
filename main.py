@@ -98,7 +98,6 @@ _hk_thread_id = None
 _is_visible = True
 _is_pinned = True
 _auto_hide_enabled = True
-_is_dragging = False
 _settings_open = False
 _cursor_entered = False
 _sidebar_interacted = False
@@ -695,20 +694,6 @@ def quit_app():
 class SidebarAPI:
     """PyWebView JS API exposed as window.pywebview.api."""
 
-    def get_pos(self):
-        """Return [x, y] of the window so JS can drag it."""
-        if _window is None:
-            return [0, 0]
-        return [int(_window.x), int(_window.y)]
-
-    def move_window(self, x, y):
-        """Move the sidebar window to logical screen coordinates."""
-        if _window is not None:
-            try:
-                _window.move(int(x), int(y))
-            except Exception:
-                pass
-
     def hide_sidebar(self):
         toggle_sidebar()
 
@@ -727,9 +712,6 @@ class SidebarAPI:
     def go_back(self):
         go_back()
 
-    def snap_left(self):
-        snap_to_edge()
-
     def snap_to_edge(self):
         snap_to_edge()
 
@@ -745,10 +727,6 @@ class SidebarAPI:
     def set_settings_open(self, is_open):
         global _settings_open
         _settings_open = bool(is_open)
-
-    def set_dragging(self, dragging):
-        global _is_dragging
-        _is_dragging = bool(dragging)
 
     def mark_interacted(self):
         global _sidebar_interacted
@@ -778,7 +756,7 @@ def inject_header():
             'display: flex; align-items: center; justify-content: space-between;',
             'padding: 0 8px; z-index: 2147483647; user-select: none;',
             'font-family: "Segoe UI", Arial, sans-serif; font-size: 12px;',
-            'color: #e8eaed; box-sizing: border-box; cursor: grab;',
+            'color: #e8eaed; box-sizing: border-box; cursor: default;',
         ].join(' ');
 
         var left = document.createElement('div');
@@ -1126,62 +1104,6 @@ def inject_header():
                 applyPinVisual(keepOpen);
             } catch (_) {}
         });
-
-        header.addEventListener('dblclick', function (e) {
-            if (e.target.closest('.sidebar-btn')) return;
-            window.pywebview.api.snap_left();
-        });
-
-        // Throttled pointer-captured window drag (max 1 IPC call per animation frame)
-        var dragging = false;
-        var rafPending = false;
-        var startSX = 0, startSY = 0, winX = 0, winY = 0;
-        var pendingX = 0, pendingY = 0, lastSentX = null, lastSentY = null;
-
-        header.addEventListener('pointerdown', async function (e) {
-            if (e.button !== 0 || e.target.closest('.sidebar-btn')) return;
-            e.preventDefault();
-            header.setPointerCapture(e.pointerId);
-            window.pywebview.api.set_dragging(true);
-            var pos = await window.pywebview.api.get_pos();
-            winX = pos[0];
-            winY = pos[1];
-            startSX = e.screenX;
-            startSY = e.screenY;
-            lastSentX = winX;
-            lastSentY = winY;
-            dragging = true;
-            header.style.cursor = 'grabbing';
-        });
-
-        header.addEventListener('pointermove', function (e) {
-            if (!dragging) return;
-            pendingX = Math.round(winX + (e.screenX - startSX));
-            pendingY = Math.round(winY + (e.screenY - startSY));
-            if (rafPending) return;
-            rafPending = true;
-            requestAnimationFrame(function () {
-                rafPending = false;
-                if (!dragging) return;
-                if (pendingX !== lastSentX || pendingY !== lastSentY) {
-                    lastSentX = pendingX;
-                    lastSentY = pendingY;
-                    window.pywebview.api.move_window(pendingX, pendingY);
-                }
-            });
-        });
-
-        function stopDrag(e) {
-            if (!dragging) return;
-            dragging = false;
-            rafPending = false;
-            header.style.cursor = 'grab';
-            window.pywebview.api.set_dragging(false);
-            try { header.releasePointerCapture(e.pointerId); } catch (_) {}
-        }
-
-        header.addEventListener('pointerup', stopDrag);
-        header.addEventListener('pointercancel', stopDrag);
     }
 
     mountHeader();
@@ -1270,7 +1192,7 @@ def cursor_monitor_loop():
     edge_since = None
 
     while not _quitting:
-        if not _auto_hide_enabled or _is_dragging or _settings_open:
+        if not _auto_hide_enabled or _settings_open:
             outside_since = None
             edge_since = None
             time.sleep(0.12)
