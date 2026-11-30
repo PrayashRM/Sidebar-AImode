@@ -31,8 +31,10 @@ HOTKEY_PIN_ID = 2
 HOTKEY_DEBOUNCE_SEC = 0.2
 AUTO_HIDE_DELAY_SEC = 0.4
 OPEN_GRACE_SEC = 1.2
-EDGE_TRIGGER_LOGICAL_PX = 10
-EDGE_HOVER_DELAY_SEC = 0.03
+EDGE_TRIGGER_LOGICAL_PX = 3
+EDGE_HOVER_DELAY_SEC = 0.09
+EDGE_VERTICAL_TOP_RATIO = 0.20
+EDGE_VERTICAL_BOTTOM_RATIO = 0.80
 HIDE_COOLDOWN_SEC = 0.6
 
 # Win32 constants
@@ -108,7 +110,7 @@ def _get_dpi_scale():
 
 
 def get_sidebar_geometry():
-    """Return logical (x, y, width, height) for the right-edge sidebar.
+    """Return logical (x, y, width, height) for the left-edge sidebar.
 
     pywebview 6.x on Windows expects logical (96-DPI) coordinates and
     multiplies them by the monitor DPI scale internally.
@@ -121,12 +123,12 @@ def get_sidebar_geometry():
             rect = wintypes.RECT()
             SPI_GETWORKAREA = 0x0030
             if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+                work_left = rect.left / scale
                 work_top = rect.top / scale
-                work_right = rect.right / scale
                 work_width = (rect.right - rect.left) / scale
                 work_height = (rect.bottom - rect.top) / scale
                 sidebar_w = min(SIDEBAR_WIDTH_LOGICAL, max(320, int(work_width * 0.45)))
-                x = int(round(work_right - sidebar_w))
+                x = int(round(work_left))
                 y = int(round(work_top))
                 return x, y, int(sidebar_w), int(round(work_height))
         except Exception:
@@ -143,7 +145,7 @@ def get_sidebar_geometry():
     work_width = primary.width / scale
     work_height = primary.height / scale
     sidebar_w = min(SIDEBAR_WIDTH_LOGICAL, max(320, int(work_width * 0.45)))
-    x = int(round((primary.x + primary.width) / scale - sidebar_w))
+    x = int(round(primary.x / scale))
     y = int(round(primary.y / scale))
     return x, y, int(sidebar_w), int(round(work_height))
 
@@ -405,8 +407,8 @@ def go_back():
             pass
 
 
-def snap_right():
-    """Re-dock the sidebar to the right edge of the primary monitor."""
+def snap_left():
+    """Re-dock the sidebar to the left edge of the primary monitor."""
     if _window is None or _quitting:
         return
     x, y, w, h = get_sidebar_geometry()
@@ -498,8 +500,8 @@ class SidebarAPI:
     def go_back(self):
         go_back()
 
-    def snap_right(self):
-        snap_right()
+    def snap_left(self):
+        snap_left()
 
     def set_dragging(self, dragging):
         global _is_dragging
@@ -643,7 +645,7 @@ def inject_header():
 
         header.addEventListener('dblclick', function (e) {
             if (e.target.closest('.sidebar-btn')) return;
-            window.pywebview.api.snap_right();
+            window.pywebview.api.snap_left();
         });
 
         // Throttled pointer-captured window drag (max 1 IPC call per animation frame)
@@ -755,7 +757,7 @@ def _get_work_area_rect(user32):
 
 
 def cursor_monitor_loop():
-    """Show sidebar when cursor touches the right edge; hide when cursor leaves."""
+    """Show sidebar when cursor touches the left edge middle band; hide on leave."""
     global _cursor_entered, _is_visible
     if platform.system() != "Windows":
         return
@@ -765,7 +767,7 @@ def cursor_monitor_loop():
     rect = wintypes.RECT()
     outside_since = None
     edge_since = None
-    edge_px = max(8, int(round(EDGE_TRIGGER_LOGICAL_PX * _get_dpi_scale())))
+    edge_px = max(3, int(round(EDGE_TRIGGER_LOGICAL_PX * _get_dpi_scale())))
 
     while not _quitting:
         if not _auto_hide_enabled or _is_dragging:
@@ -792,7 +794,7 @@ def cursor_monitor_loop():
 
         now = time.monotonic()
 
-        # When hidden: touching the right edge of the primary monitor brings it back
+        # When hidden: touching the left edge (middle 20%-80% band) brings it back
         if not _is_visible:
             outside_since = None
             if now - _hidden_at < HIDE_COOLDOWN_SEC:
@@ -802,16 +804,18 @@ def cursor_monitor_loop():
 
             work = _get_work_area_rect(user32)
             if work:
-                w_left, w_top, w_right, w_bottom = work
-                # Allow full vertical span along the right edge (including near taskbar)
-                at_right_edge = (
-                    (w_right - edge_px <= pt.x <= w_right)
-                    and (w_top <= pt.y <= w_bottom + 120)
+                w_left, w_top, _w_right, w_bottom = work
+                work_h = w_bottom - w_top
+                band_top = w_top + int(round(work_h * EDGE_VERTICAL_TOP_RATIO))
+                band_bottom = w_top + int(round(work_h * EDGE_VERTICAL_BOTTOM_RATIO))
+                at_left_edge = (
+                    (w_left <= pt.x <= w_left + edge_px)
+                    and (band_top <= pt.y <= band_bottom)
                 )
             else:
-                at_right_edge = False
+                at_left_edge = False
 
-            if at_right_edge:
+            if at_left_edge:
                 if edge_since is None:
                     edge_since = now
                 elif now - edge_since >= EDGE_HOVER_DELAY_SEC:
@@ -934,12 +938,12 @@ def main():
             default=True,
         ),
         pystray.MenuItem(
-            "Auto-Show / Hide at Right Edge",
+            "Auto-Show / Hide at Left Edge",
             lambda _icon, _item: toggle_auto_hide(),
             checked=lambda _item: _auto_hide_enabled,
         ),
         pystray.MenuItem("New AI Mode Chat", lambda _icon, _item: goto_home()),
-        pystray.MenuItem("Snap to Right Edge", lambda _icon, _item: snap_right()),
+        pystray.MenuItem("Snap to Left Edge", lambda _icon, _item: snap_left()),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Quit", lambda _icon, _item: quit_app()),
     )

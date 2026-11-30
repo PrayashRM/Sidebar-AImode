@@ -4,8 +4,9 @@ A lightweight, system-wide desktop sidebar application for Windows that loads Go
 
 ## Features
 
-- **System-Wide Sidebar**: Docks cleanly to the right edge of the primary monitor
-- **Global Hotkey**: Toggle the sidebar from anywhere using `Alt + Space`
+- **System-Wide Sidebar**: Docks cleanly to the left edge of the primary monitor
+- **Global Hotkeys**: Toggle visibility with `Alt + Space`, or toggle **Keep Open** with `Alt + P`
+- **Precision Edge Trigger**: Hovering the middle (`20%–80%`) of the left edge auto-opens the sidebar; moving away auto-hides it (pauses while actively focused/typing)
 - **Persistent Storage**: Google login sessions and AI chat history persist across restarts
 - **Custom Top Bar**: Dark-mode header with drag, reload, pin, and hide controls
 - **System Tray Integration**: Persistent tray icon with menu options
@@ -56,7 +57,7 @@ python main.py
 
 ### Using the Hotkey
 
-Press `Alt + Space` anywhere in Windows to toggle the sidebar visibility.
+Press `Alt + Space` anywhere in Windows to toggle the sidebar visibility, or `Alt + P` to pin/unpin **Keep Open** mode.
 
 ### System Tray Menu
 
