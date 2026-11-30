@@ -1,6 +1,6 @@
 # Google AI Sidebar
 
-A lightweight, system-wide desktop sidebar application for Windows that loads `https://google.com` and can be toggled globally from anywhere in the OS, even when no browser is open.
+A lightweight, system-wide desktop sidebar application for Windows that loads Google Search AI Mode (`https://www.google.com/search?udm=50`) and can be toggled globally from anywhere in the OS, even when no browser is open.
 
 ## Features
 
@@ -15,8 +15,8 @@ A lightweight, system-wide desktop sidebar application for Windows that loads `h
 
 | Component | Library | Purpose |
 |-----------|---------|---------|
-| WebView | `pywebview` (edgechromium backend) | Native Windows web rendering |
-| System Tray | `pystrich` | Windows notification area icon |
+| WebView | `pywebview` (edgechromium backend) | Native Windows web rendering via WebView2 |
+| System Tray | `pystray` | Windows notification area icon |
 | Icons | `Pillow` | Generating tray icon images |
 | Hotkeys | `keyboard` | Global keyboard shortcut registration |
 | Display | `screeninfo` | Multi-monitor awareness |
@@ -71,11 +71,8 @@ Right-click the tray icon (in the notification area) for options:
 ### Quick Build
 
 ```powershell
-# Build with console window (for debugging)
-pyinstaller --console main.py
-
-# Build release version (no console window)
-pyinstaller --noconsole --onefile main.py
+# Build release version (no console window, single file)
+python -m PyInstaller --noconsole --onefile --name GoogleAI_Sidebar main.py
 ```
 
 ### Using the Spec File
@@ -83,7 +80,7 @@ pyinstaller --noconsole --onefile main.py
 For a more optimized build:
 
 ```powershell
-pyinstaller google_ai_sidebar.spec
+python -m PyInstaller GoogleAI_Sidebar.spec
 ```
 
 ### Build Options Explained
@@ -110,8 +107,10 @@ Copy this file to any Windows machine and run it directly.
 google_ai_sidebar/
 ├── main.py              # Main application code
 ├── requirements.txt   # Python dependencies
-├── google_ai_sidebar.spec  # PyInstaller build configuration
-└── README.md            # This documentation
+├── GoogleAI_Sidebar.spec  # PyInstaller build configuration
+├── build_exe.bat      # Windows build script
+├── run.bat            # Windows run script
+└── README.md          # This documentation
 ```
 
 ## Configuration
@@ -230,7 +229,7 @@ signtool sign /f certificate.pfx /p password dist/GoogleAI_Sidebar.exe
 
 ```
 ┌─────────────────────────────────────────┐
-│  System Tray (pystrich)                 │
+│  System Tray (pystray)                  │
 │  ┌───────────────────────────────────┐  │
 │  │  WebView2 Surface (pywebview)     │  │
 │  │  ┌─────────────────────────────┐  │  │

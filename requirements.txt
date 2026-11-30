@@ -1,23 +1,30 @@
 # Google AI Sidebar - Python Dependencies
-# Compatible with Python 3.8+
+# Install with:  python -m pip install -r requirements.txt
+#
+# Correct package names (import name -> pip package):
+#   import webview   -> pywebview
+#   import pystray   -> pystray        (NOT "pystrich" - that is a barcode lib)
+#   from PIL ...     -> Pillow
+#   import screeninfo-> screeninfo
+#   import keyboard  -> keyboard
 
-# Core WebView2 backend for native Windows web rendering
-pywebview>=4.4.0
+# Core: native Windows WebView2 (Edge Chromium) rendering
+pywebview>=5.0
 
-# System tray icon support
-pystrich>=0.4.0
+# .NET bridge required by the pywebview Windows (edgechromium) backend
+pythonnet>=3.0.1
 
-# Image manipulation for tray icon generation
+# System tray icon in the Windows notification area
+pystray>=0.19.5
+
+# Image handling (tray icon generation) + pystray needs it for icons
 Pillow>=10.0.0
 
-# Multi-monitor detection
-screeninfo>=0.2.2
+# Multi-monitor / screen geometry detection
+screeninfo>=0.8.1
 
-# Global keyboard hotkeys (system-wide)
+# System-wide global hotkeys (Alt + Space)
 keyboard>=0.13.5
 
-# PyInstaller for building standalone .exe
+# Packaging into a standalone windowed .exe
 pyinstaller>=6.0.0
-
-# Platform check utility
-platformdirs>=4.0.0
