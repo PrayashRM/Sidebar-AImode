@@ -1,420 +1,846 @@
 #!/usr/bin/env python3
 """
-Google AI Sidebar - System-wide desktop sidebar for Windows
-Docks to the right edge of the primary monitor and loads google.com
+Google AI Sidebar - System-wide desktop sidebar for Windows.
+Docks to the right edge of the primary monitor and loads Google Search AI Mode.
+Toggled globally with Alt + Space via native Win32 RegisterHotKey.
 """
 
-import os
-import sys
-import threading
 import ctypes
 import platform
-import json
+import threading
+import time
 from pathlib import Path
 
-import pywebview
-import pystrich
+import pystray
+import webview
 from PIL import Image, ImageDraw
-from screeninfo import get_monitors
 
-# Windows-specific imports
 if platform.system() == "Windows":
-    import keyboard
     from ctypes import wintypes
 
+# ---------------------------------------------------------------------------
 # Constants
+# ---------------------------------------------------------------------------
 APP_TITLE = "Google AI Mode"
-GOOGLE_URL = "https://google.com"
+GOOGLE_AI_URL = "https://www.google.com/search?udm=50"
 STORAGE_PATH = Path.home() / ".google_ai_sidebar"
-SIDEBAR_WIDTH = 320
-TITLE_BAR_HEIGHT = 32
-HOTKEY = "alt+space"
+LAST_URL_FILE = STORAGE_PATH / "last_url.txt"
+SIDEBAR_WIDTH_LOGICAL = 420
+HOTKEY_ID = 1
+HOTKEY_DEBOUNCE_SEC = 0.2
+AUTO_HIDE_DELAY_SEC = 0.35
+OPEN_GRACE_SEC = 1.0
+EDGE_TRIGGER_PX = 8
+EDGE_HOVER_DELAY_SEC = 0.08
+HIDE_COOLDOWN_SEC = 0.7
 
+# Win32 constants
+MOD_ALT = 0x0001
+MOD_NOREPEAT = 0x4000
+VK_SPACE = 0x20
+WM_HOTKEY = 0x0312
+WM_QUIT = 0x0012
+SW_SHOW = 5
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWCP_ROUND = 2
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+# ---------------------------------------------------------------------------
 # Global state
+# ---------------------------------------------------------------------------
 _window = None
+_tray_icon = None
+_hwnd = None
+_hk_thread_id = None
 _is_visible = True
 _is_pinned = True
-_tray_icon = None
-_hotkey_thread = None
+_auto_hide_enabled = True
+_is_dragging = False
+_cursor_entered = False
+_shown_at = time.monotonic()
+_hidden_at = 0.0
+_quitting = False
+_last_hotkey_ts = 0.0
+_state_lock = threading.Lock()
 
 
-def get_taskbar_height():
-    """
-    Calculate the Windows taskbar height to avoid overlap.
-    Uses Windows API to get the working area.
-    """
+# ---------------------------------------------------------------------------
+# DPI & Screen geometry (primary monitor work area excludes the taskbar)
+# ---------------------------------------------------------------------------
+def _enable_dpi_awareness():
+    """Ensure Win32 APIs and WinForms use consistent DPI-aware coordinates."""
     if platform.system() != "Windows":
-        return 0
-
+        return
     try:
-        user32 = ctypes.windll.user32
-        monitor = user32.MonitorFromWindow(0, 2)  # MONITOR_DEFAULTTONEAREST = 2
-        monitor_info = wintypes.MONITORINFOEX()
-        monitor_info.cbSize = ctypes.sizeof(wintypes.MONITORINFOEX)
-        user32.GetMonitorInfoW(monitor, ctypes.byref(monitor_info))
-
-        primary_monitors = get_monitors()
-        if primary_monitors:
-            primary = primary_monitors[0]
-            full_height = primary.height
-            work_area = monitor_info.rcWork
-            work_area_height = abs(work_area.bottom - work_area.top)
-            taskbar_height = full_height - work_area_height
-            return max(0, taskbar_height)
+        ctypes.windll.user32.SetProcessDPIAware()
     except Exception:
         pass
 
-    return 0
+
+def _get_dpi_scale():
+    """Return the system DPI scale factor (1.0 at 96 DPI)."""
+    if platform.system() != "Windows":
+        return 1.0
+    try:
+        dpi = ctypes.windll.user32.GetDpiForSystem()
+        if dpi > 0:
+            return dpi / 96.0
+    except Exception:
+        pass
+    return 1.0
 
 
-def get_sidebar_position():
+def get_sidebar_geometry():
+    """Return logical (x, y, width, height) for the right-edge sidebar.
+
+    pywebview 6.x on Windows expects logical (96-DPI) coordinates and
+    multiplies them by the monitor DPI scale internally.
     """
-    Calculate the sidebar position on the primary monitor,
-    accounting for taskbar height.
-    """
+    scale = _get_dpi_scale()
+
+    if platform.system() == "Windows":
+        try:
+            user32 = ctypes.windll.user32
+            rect = wintypes.RECT()
+            SPI_GETWORKAREA = 0x0030
+            if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+                work_top = rect.top / scale
+                work_right = rect.right / scale
+                work_width = (rect.right - rect.left) / scale
+                work_height = (rect.bottom - rect.top) / scale
+                sidebar_w = min(SIDEBAR_WIDTH_LOGICAL, max(320, int(work_width * 0.45)))
+                x = int(round(work_right - sidebar_w))
+                y = int(round(work_top))
+                return x, y, int(sidebar_w), int(round(work_height))
+        except Exception:
+            pass
+
+    # Lazy fallback to screeninfo only if Win32 API fails
+    from screeninfo import get_monitors
+
     monitors = get_monitors()
     if not monitors:
-        return 0, 0, SIDEBAR_WIDTH, 600
+        return 0, 0, SIDEBAR_WIDTH_LOGICAL, 720
 
-    primary = monitors[0]
-    taskbar_height = get_taskbar_height()
-
-    # Calculate sidebar height (full screen height minus taskbar)
-    sidebar_height = primary.height - taskbar_height
-
-    # Position at right edge, top aligned
-    x = primary.x + primary.width - SIDEBAR_WIDTH
-    y = primary.y
-
-    return x, y, SIDEBAR_WIDTH, sidebar_height
+    primary = next((m for m in monitors if getattr(m, "is_primary", False)), monitors[0])
+    work_width = primary.width / scale
+    work_height = primary.height / scale
+    sidebar_w = min(SIDEBAR_WIDTH_LOGICAL, max(320, int(work_width * 0.45)))
+    x = int(round((primary.x + primary.width) / scale - sidebar_w))
+    y = int(round(primary.y / scale))
+    return x, y, int(sidebar_w), int(round(work_height))
 
 
-def create_tray_icon():
-    """
-    Create a minimal 16x16 tray icon using Pillow.
-    """
-    img = Image.new('RGB', (16, 16), color=(60, 60, 60))
+def _get_hwnd():
+    """Cache and return the Win32 HWND for our sidebar window."""
+    global _hwnd
+    if platform.system() != "Windows":
+        return None
+    if _hwnd:
+        return _hwnd
+    try:
+        hwnd = ctypes.windll.user32.FindWindowW(None, APP_TITLE)
+        if hwnd:
+            _hwnd = hwnd
+    except Exception:
+        pass
+    return _hwnd
+
+
+def _apply_native_window_style():
+    """Apply Windows 11 dark mode and rounded corners to the frameless window."""
+    if platform.system() != "Windows":
+        return
+    hwnd = _get_hwnd()
+    if not hwnd:
+        return
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        dark = ctypes.c_int(1)
+        dwmapi.DwmSetWindowAttribute(
+            hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ctypes.byref(dark), ctypes.sizeof(dark)
+        )
+        corner = ctypes.c_int(DWMWCP_ROUND)
+        dwmapi.DwmSetWindowAttribute(
+            hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(corner), ctypes.sizeof(corner)
+        )
+    except Exception:
+        pass
+
+
+def _focus_window_win32():
+    """Bring the sidebar window to the foreground cleanly without blocking."""
+    if platform.system() != "Windows":
+        return
+    hwnd = _get_hwnd()
+    if not hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        fg_hwnd = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        cur_tid = kernel32.GetCurrentThreadId()
+
+        if fg_tid and fg_tid != cur_tid:
+            user32.AttachThreadInput(cur_tid, fg_tid, True)
+            user32.ShowWindow(hwnd, SW_SHOW)
+            user32.SetForegroundWindow(hwnd)
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+        else:
+            user32.ShowWindow(hwnd, SW_SHOW)
+            user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Tray icon (Pillow-generated, no external image file required)
+# ---------------------------------------------------------------------------
+def create_tray_image():
+    img = Image.new("RGB", (64, 64), color=(30, 30, 30))
     draw = ImageDraw.Draw(img)
-    
-    # Draw a simple "G" pattern
-    draw.rectangle((4, 2, 6, 14), fill=(100, 150, 255))
-    draw.ellipse((8, 4, 12, 10), fill=(100, 150, 255))
-    
-    icon_path = STORAGE_PATH / "icon.png"
-    img.save(icon_path)
-    return str(icon_path)
+    draw.rounded_rectangle(
+        (8, 8, 56, 56),
+        radius=12,
+        fill=(45, 45, 45),
+        outline=(100, 150, 255),
+        width=3,
+    )
+    draw.rectangle((24, 16, 32, 48), fill=(100, 150, 255))
+    draw.ellipse((36, 22, 48, 34), fill=(100, 150, 255))
+    return img
+
+
+# ---------------------------------------------------------------------------
+# Chat URL / session memory helpers
+# ---------------------------------------------------------------------------
+def _load_initial_url():
+    """Restore the last active Google AI Mode URL if available."""
+    try:
+        if LAST_URL_FILE.exists():
+            saved = LAST_URL_FILE.read_text(encoding="utf-8").strip()
+            if saved.startswith(("https://www.google.com/", "https://google.com/")):
+                return saved
+    except Exception:
+        pass
+    return GOOGLE_AI_URL
+
+
+def _save_current_url():
+    """Persist the current Google URL so restarts resume the active chat."""
+    if _window is None:
+        return
+    try:
+        url = _window.get_current_url()
+        if url and url.startswith(("https://www.google.com/", "https://google.com/")):
+            LAST_URL_FILE.write_text(url, encoding="utf-8")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Sidebar control helpers (never hold _state_lock across pywebview UI calls!)
+# ---------------------------------------------------------------------------
+def show_sidebar():
+    """Show and focus the sidebar without reloading or resetting chat."""
+    global _is_visible, _cursor_entered, _shown_at
+    with _state_lock:
+        if _window is None or _quitting or _is_visible:
+            return
+        _is_visible = True
+        _cursor_entered = False
+        _shown_at = time.monotonic()
+
+    try:
+        _window.show()
+        _focus_window_win32()
+    except Exception:
+        pass
+
+
+def hide_sidebar():
+    """Hide the sidebar while keeping the WebView2 session and chat in memory."""
+    global _is_visible, _hidden_at
+    with _state_lock:
+        if _window is None or _quitting or not _is_visible:
+            return
+        _is_visible = False
+        _hidden_at = time.monotonic()
+
+    _save_current_url()
+    try:
+        _window.hide()
+    except Exception:
+        pass
 
 
 def toggle_sidebar():
-    """
-    Toggle the sidebar visibility.
-    """
-    global _is_visible, _window
-    
-    if _window and hasattr(_window, 'hide'):
-        if _is_visible:
-            _window.hide()
-            _is_visible = False
-        else:
-            _window.show()
-            _window.raise_window()
-            _is_visible = True
+    """Show/focus the sidebar if hidden, hide it if visible."""
+    with _state_lock:
+        if _window is None or _quitting:
+            return
+        currently_visible = _is_visible
+
+    if currently_visible:
+        hide_sidebar()
+    else:
+        show_sidebar()
 
 
-def reload_page():
-    """
-    Reload the current page.
-    """
-    global _window
-    if _window and hasattr(_window, 'reload'):
-        _window.reload()
+def toggle_auto_hide():
+    """Toggle auto-hide when cursor leaves sidebar bounds."""
+    global _auto_hide_enabled
+    with _state_lock:
+        _auto_hide_enabled = not _auto_hide_enabled
+        return _auto_hide_enabled
 
 
-def quit_app():
-    """
-    Quit the application cleanly.
-    """
-    global _window, _tray_icon
-    if _window:
-        _window.destroy()
-    if _tray_icon:
-        _tray_icon.shutdown()
-    sys.exit(0)
-
-
-def hide_sidebar_py():
-    """
-    Hide sidebar function called from JS.
-    """
+def _on_hotkey():
+    """Debounced global hotkey callback for Alt + Space."""
+    global _last_hotkey_ts
+    now = time.monotonic()
+    if now - _last_hotkey_ts < HOTKEY_DEBOUNCE_SEC:
+        return
+    _last_hotkey_ts = now
     toggle_sidebar()
 
 
-def toggle_pin_py():
-    """
-    Toggle pin function called from JS.
-    """
-    global _is_pinned, _window
-    
-    if _window and hasattr(_window, 'attributes'):
-        _is_pinned = not _is_pinned
-        if _is_pinned:
-            _window.attributes['on_top'] = True
-        else:
-            _window.attributes['on_top'] = False
-        return _is_pinned
-    return False
-
-
 def goto_home():
-    """
-    Navigate back to the home URL.
-    """
-    global _window
-    if _window and hasattr(_window, 'load_url'):
-        _window.load_url(GOOGLE_URL)
+    """Navigate back to Google AI Mode."""
+    if _window is not None and not _quitting:
+        try:
+            _window.load_url(GOOGLE_AI_URL)
+        except Exception:
+            pass
 
 
-def hotkey_listener():
-    """
-    Background thread for listening to global hotkey.
-    """
+def reload_page():
+    """Reload the current page in the sidebar."""
+    if _window is not None and not _quitting:
+        try:
+            _window.evaluate_js("window.location.reload();")
+        except Exception:
+            pass
+
+
+def go_back():
+    """Navigate back in browser history."""
+    if _window is not None and not _quitting:
+        try:
+            _window.evaluate_js("window.history.back();")
+        except Exception:
+            pass
+
+
+def snap_right():
+    """Re-dock the sidebar to the right edge of the primary monitor."""
+    if _window is None or _quitting:
+        return
+    x, y, w, h = get_sidebar_geometry()
     try:
-        keyboard.add_hotkey(HOTKEY, toggle_sidebar)
-        keyboard.wait()
-    except Exception as e:
-        print(f"Hotkey listener error: {e}")
+        _window.resize(w, h)
+        _window.move(x, y)
+    except Exception:
+        pass
+
+
+def toggle_pin():
+    """Toggle always-on-top."""
+    global _is_pinned
+    with _state_lock:
+        if _window is None or _quitting:
+            return False
+        _is_pinned = not _is_pinned
+        pinned = _is_pinned
+
+    try:
+        _window.on_top = pinned
+    except Exception:
+        pass
+    return pinned
+
+
+def quit_app():
+    """Cleanly shut down hotkeys, tray, window, and exit."""
+    global _quitting
+    _save_current_url()
+    with _state_lock:
+        if _quitting:
+            return
+        _quitting = True
+
+    if platform.system() == "Windows" and _hk_thread_id:
+        try:
+            ctypes.windll.user32.PostThreadMessageW(_hk_thread_id, WM_QUIT, 0, 0)
+        except Exception:
+            pass
+
+    if _tray_icon is not None:
+        try:
+            _tray_icon.stop()
+        except Exception:
+            pass
+
+    if _window is not None:
+        try:
+            _window.destroy()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# JS bridge exposed to the injected top bar
+# ---------------------------------------------------------------------------
+class SidebarAPI:
+    """PyWebView JS API exposed as window.pywebview.api."""
+
+    def get_pos(self):
+        """Return [x, y] of the window so JS can drag it."""
+        if _window is None:
+            return [0, 0]
+        return [int(_window.x), int(_window.y)]
+
+    def move_window(self, x, y):
+        """Move the sidebar window to logical screen coordinates."""
+        if _window is not None:
+            try:
+                _window.move(int(x), int(y))
+            except Exception:
+                pass
+
+    def hide_sidebar(self):
+        toggle_sidebar()
+
+    def toggle_pin(self):
+        return toggle_pin()
+
+    def goto_home(self):
+        goto_home()
+
+    def reload_page(self):
+        reload_page()
+
+    def go_back(self):
+        go_back()
+
+    def snap_right(self):
+        snap_right()
+
+    def set_dragging(self, dragging):
+        global _is_dragging
+        _is_dragging = bool(dragging)
+
+
+# ---------------------------------------------------------------------------
+# Custom dark top bar injected into the web page (zero-lag, Trusted-Types safe)
+# ---------------------------------------------------------------------------
+def inject_header():
+    """Inject a 32px dark header bar with drag, nav, reload, pin, and hide controls."""
+    if _window is None or _quitting:
+        return
+
+    js = r"""
+(function () {
+    function mountHeader() {
+        if (!document.body) return;
+        if (document.getElementById('google-ai-sidebar-header')) return;
+
+        var header = document.createElement('div');
+        header.id = 'google-ai-sidebar-header';
+        header.className = 'sidebar-header';
+        header.style.cssText = [
+            'position: fixed; top: 0; left: 0; width: 100%; height: 32px;',
+            'background: #1f1f1f; border-bottom: 1px solid #333333;',
+            'display: flex; align-items: center; justify-content: space-between;',
+            'padding: 0 8px; z-index: 2147483647; user-select: none;',
+            'font-family: "Segoe UI", Arial, sans-serif; font-size: 12px;',
+            'color: #e8eaed; box-sizing: border-box; cursor: grab;',
+        ].join(' ');
+
+        var left = document.createElement('div');
+        left.style.cssText = 'display: flex; align-items: center; gap: 6px; pointer-events: none;';
+
+        var badge = document.createElement('span');
+        badge.textContent = '\u2726';
+        badge.style.cssText = 'color: #8ab4f8; font-size: 13px; line-height: 1;';
+
+        var title = document.createElement('span');
+        title.textContent = 'Google AI Mode';
+        title.style.cssText = 'font-weight: 600; color: #ffffff; letter-spacing: 0.2px;';
+
+        left.appendChild(badge);
+        left.appendChild(title);
+
+        var controls = document.createElement('div');
+        controls.style.cssText = 'display: flex; align-items: center; gap: 4px;';
+
+        function makeBtn(symbol, titleAttr) {
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'sidebar-btn';
+            b.title = titleAttr;
+            b.style.cssText = [
+                'width: 22px; height: 22px; background: #2d2e30; border: 1px solid #3c4043;',
+                'border-radius: 4px; display: inline-flex; align-items: center;',
+                'justify-content: center; cursor: pointer; padding: 0; margin: 0;',
+                'color: #e8eaed; font-size: 12px; line-height: 1;',
+            ].join(' ');
+            var span = document.createElement('span');
+            span.textContent = symbol;
+            b.appendChild(span);
+            b.addEventListener('mouseenter', function () { b.style.background = '#3c4043'; });
+            b.addEventListener('mouseleave', function () { b.style.background = '#2d2e30'; });
+            return b;
+        }
+
+        var backBtn = makeBtn('\u2190', 'Back');
+        var reloadBtn = makeBtn('\u21bb', 'Reload Page');
+        var homeBtn = makeBtn('\u2726', 'New AI Mode Chat');
+        var pinBtn = makeBtn('\uD83D\uDCCC', 'Toggle Always on Top');
+        var hideBtn = makeBtn('\u2014', 'Hide Sidebar (Alt + Space)');
+
+        controls.appendChild(backBtn);
+        controls.appendChild(reloadBtn);
+        controls.appendChild(homeBtn);
+        controls.appendChild(pinBtn);
+        controls.appendChild(hideBtn);
+
+        header.appendChild(left);
+        header.appendChild(controls);
+
+        document.body.insertBefore(header, document.body.firstChild);
+        document.documentElement.style.paddingTop = '32px';
+        document.documentElement.style.boxSizing = 'border-box';
+
+        backBtn.addEventListener('click', function () {
+            window.pywebview.api.go_back();
+        });
+        reloadBtn.addEventListener('click', function () {
+            window.pywebview.api.reload_page();
+        });
+        homeBtn.addEventListener('click', function () {
+            window.pywebview.api.goto_home();
+        });
+        hideBtn.addEventListener('click', function () {
+            window.pywebview.api.hide_sidebar();
+        });
+        pinBtn.addEventListener('click', async function () {
+            var pinned = await window.pywebview.api.toggle_pin();
+            pinBtn.firstChild.textContent = pinned ? '\uD83D\uDCCC' : '\uD83D\uDCCD';
+            pinBtn.style.opacity = pinned ? '1' : '0.6';
+        });
+
+        header.addEventListener('dblclick', function (e) {
+            if (e.target.closest('.sidebar-btn')) return;
+            window.pywebview.api.snap_right();
+        });
+
+        // Throttled pointer-captured window drag (max 1 IPC call per animation frame)
+        var dragging = false;
+        var rafPending = false;
+        var startSX = 0, startSY = 0, winX = 0, winY = 0;
+        var pendingX = 0, pendingY = 0, lastSentX = null, lastSentY = null;
+
+        header.addEventListener('pointerdown', async function (e) {
+            if (e.button !== 0 || e.target.closest('.sidebar-btn')) return;
+            e.preventDefault();
+            header.setPointerCapture(e.pointerId);
+            window.pywebview.api.set_dragging(true);
+            var pos = await window.pywebview.api.get_pos();
+            winX = pos[0];
+            winY = pos[1];
+            startSX = e.screenX;
+            startSY = e.screenY;
+            lastSentX = winX;
+            lastSentY = winY;
+            dragging = true;
+            header.style.cursor = 'grabbing';
+        });
+
+        header.addEventListener('pointermove', function (e) {
+            if (!dragging) return;
+            pendingX = Math.round(winX + (e.screenX - startSX));
+            pendingY = Math.round(winY + (e.screenY - startSY));
+            if (rafPending) return;
+            rafPending = true;
+            requestAnimationFrame(function () {
+                rafPending = false;
+                if (!dragging) return;
+                if (pendingX !== lastSentX || pendingY !== lastSentY) {
+                    lastSentX = pendingX;
+                    lastSentY = pendingY;
+                    window.pywebview.api.move_window(pendingX, pendingY);
+                }
+            });
+        });
+
+        function stopDrag(e) {
+            if (!dragging) return;
+            dragging = false;
+            rafPending = false;
+            header.style.cursor = 'grab';
+            window.pywebview.api.set_dragging(false);
+            try { header.releasePointerCapture(e.pointerId); } catch (_) {}
+        }
+
+        header.addEventListener('pointerup', stopDrag);
+        header.addEventListener('pointercancel', stopDrag);
+    }
+
+    mountHeader();
+
+    // Lightweight SPA guard (no expensive subtree MutationObserver)
+    if (!window.__sidebarHeaderInterval) {
+        window.__sidebarHeaderInterval = window.setInterval(function () {
+            if (!document.getElementById('google-ai-sidebar-header')) {
+                mountHeader();
+            }
+        }, 1200);
+    }
+})();
+    """
+
+    try:
+        if hasattr(_window, "evaluate_js"):
+            _window.evaluate_js(js)
+    except Exception:
+        pass
 
 
 def on_loaded():
-    """
-    Callback when webview is loaded - inject UI elements.
-    """
-    inject_ui_elements()
+    """Callback fired each time the web page finishes loading."""
+    _apply_native_window_style()
+    inject_header()
+    _save_current_url()
 
 
-def inject_ui_elements():
-    """
-    Inject a custom UI overlay on top of the webview.
-    """
-    global _window
-    
-    if not _window:
+def on_closed():
+    """Callback fired when the window is closed (e.g. Alt+F4)."""
+    quit_app()
+
+
+# ---------------------------------------------------------------------------
+# Edge-hover auto-show & auto-hide monitor
+# ---------------------------------------------------------------------------
+def _get_work_area_rect(user32):
+    """Return physical (left, top, right, bottom) of the primary work area."""
+    rect = wintypes.RECT()
+    SPI_GETWORKAREA = 0x0030
+    if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+        return rect.left, rect.top, rect.right, rect.bottom
+    return None
+
+
+def cursor_monitor_loop():
+    """Show sidebar when cursor touches the right edge; hide when cursor leaves."""
+    global _cursor_entered
+    if platform.system() != "Windows":
         return
-    
-    # JS to inject custom header
-    js = """
-    (function() {
-        var style = document.createElement('style');
-        style.innerHTML = `
-            body {
-                margin: 32px 0 0 0 !important;
-                padding: 0 !important;
-                background: #1e1e1e !important;
-                overflow-y: auto !important;
-            }
-            .sidebar-header {
-                position: fixed;
-                top: 0;
-                left: 0;
-                width: 100%;
-                height: 32px;
-                background: #2d2d2d;
-                display: flex;
-                align-items: center;
-                justify-content: space-between;
-                padding: 0 8px;
-                z-index: 99999;
-                user-select: none;
-                font-family: Segoe UI, Arial, sans-serif;
-                font-size: 12px;
-                color: #e0e0e0;
-            }
-            .sidebar-title {
-                font-weight: 500;
-                color: #ffffff;
-            }
-            .sidebar-controls {
-                display: flex;
-                gap: 4px;
-            }
-            .sidebar-btn {
-                width: 16px;
-                height: 16px;
-                background: #3c3c3c;
-                border-radius: 2px;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                cursor: pointer;
-                transition: background 0.15s;
-            }
-            .sidebar-btn:hover {
-                background: #5c5c5c;
-            }
-            .sidebar-btn-icon {
-                font-size: 10px;
-                color: #e0e0e0;
-            }
-        `;
-        if (!document.head.querySelector('#sidebar-style')) {
-            style.id = 'sidebar-style';
-            document.head.appendChild(style);
-        }
-        
-        if (!document.body.querySelector('.sidebar-header')) {
-            var header = document.createElement('div');
-            header.className = 'sidebar-header';
-            header.innerHTML = `<div style="display:flex;align-items:center;gap:8px;">
-                    <span class="sidebar-title">Google AI Mode</span>
-                </div>
-                <div class="sidebar-controls">
-                    <div class="sidebar-btn" id="reload-btn" title="Reload/Home">
-                        <span class="sidebar-btn-icon">\\u21f3</span>
-                    </div>
-                    <div class="sidebar-btn" id="pin-btn" title="Pin">
-                        <span class="sidebar-btn-icon">\\ud83d\\udcc9</span>
-                    </div>
-                    <div class="sidebar-btn" id="hide-btn" title="Hide">
-                        <span class="sidebar-btn-icon">&mdash;</span>
-                    </div>
-                </div>`;
-            document.body.insertBefore(header, document.body.firstChild);
-            
-            // Add button handlers
-            header.querySelector('#reload-btn').onclick = function() {
-                location.reload();
-            };
-            header.querySelector('#hide-btn').onclick = function() {
-                pywebview.api.call('hide_sidebar_py', []);
-            };
-            header.querySelector('#pin-btn').onclick = function() {
-                var pinned = pywebview.api.call('toggle_pin_py', []);
-                this.querySelector('.sidebar-btn-icon').textContent = pinned ? '\\ud83d\\udcc9' : '\\ud83d\\udcc0';
-            };
-            
-            // Header drag functionality
-            header.onmousedown = function(e) {
-                if (e.target !== this && !this.contains(e.target)) return;
-                e.preventDefault();
-                
-                var startX = e.clientX;
-                var startY = e.clientY;
-                var rect = window.outerRect;
-                
-                function onMouseMove(e2) {
-                    if (!rect) return;
-                    var newX = rect.left + (e2.clientX - startX);
-                    var newY = rect.top + (e2.clientY - startY);
-                    window.moveBy(newX - rect.left, newY - rect.top);
-                }
-                
-                function onMouseUp() {
-                    document.removeEventListener('mousemove', onMouseMove);
-                    document.removeEventListener('mouseup', onMouseUp);
-                }
-                
-                document.addEventListener('mousemove', onMouseMove);
-                document.addEventListener('mouseup', onMouseUp);
-            };
-        }
-    })();
-    """
-    
-    if _window and hasattr(_window, 'execute_javascript'):
-        _window.execute_javascript(js)
+
+    user32 = ctypes.windll.user32
+    pt = wintypes.POINT()
+    rect = wintypes.RECT()
+    outside_since = None
+    edge_since = None
+
+    while not _quitting:
+        if not _auto_hide_enabled or _is_dragging:
+            outside_since = None
+            edge_since = None
+            time.sleep(0.15)
+            continue
+
+        try:
+            got_pt = user32.GetCursorPos(ctypes.byref(pt))
+        except Exception:
+            time.sleep(0.15)
+            continue
+
+        if not got_pt:
+            time.sleep(0.15)
+            continue
+
+        now = time.monotonic()
+
+        # When hidden: touching the right edge of the screen brings it back
+        if not _is_visible:
+            outside_since = None
+            if now - _hidden_at < HIDE_COOLDOWN_SEC:
+                edge_since = None
+                time.sleep(0.08)
+                continue
+
+            work = _get_work_area_rect(user32)
+            if work:
+                _, w_top, w_right, w_bottom = work
+                at_right_edge = (pt.x >= w_right - EDGE_TRIGGER_PX) and (w_top <= pt.y <= w_bottom)
+            else:
+                at_right_edge = False
+
+            if at_right_edge:
+                if edge_since is None:
+                    edge_since = now
+                elif now - edge_since >= EDGE_HOVER_DELAY_SEC:
+                    edge_since = None
+                    show_sidebar()
+            else:
+                edge_since = None
+
+            time.sleep(0.06)
+            continue
+
+        # When visible: leaving sidebar bounds for AUTO_HIDE_DELAY_SEC hides it
+        edge_since = None
+        hwnd = _get_hwnd()
+        if not hwnd:
+            time.sleep(0.15)
+            continue
+
+        try:
+            got_rect = user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        except Exception:
+            time.sleep(0.15)
+            continue
+
+        if not got_rect:
+            time.sleep(0.15)
+            continue
+
+        inside = (rect.left <= pt.x <= rect.right) and (rect.top <= pt.y <= rect.bottom)
+
+        if inside:
+            _cursor_entered = True
+            outside_since = None
+        else:
+            can_auto_hide = _cursor_entered or (
+                (now - _shown_at >= OPEN_GRACE_SEC)
+                and (user32.GetForegroundWindow() != hwnd)
+            )
+            if can_auto_hide:
+                if outside_since is None:
+                    outside_since = now
+                elif now - outside_since >= AUTO_HIDE_DELAY_SEC:
+                    outside_since = None
+                    hide_sidebar()
+            else:
+                outside_since = None
+
+        time.sleep(0.08)
 
 
-def setup_webview_options():
-    """
-    Configure WebView2 with persistent storage and custom user agent.
-    """
-    STORAGE_PATH.mkdir(parents=True, exist_ok=True)
-    
-    webview_options = {
-        "storage_path": str(STORAGE_PATH / "webdata"),
-        "private_mode": False,
-        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    }
-    return webview_options
+# ---------------------------------------------------------------------------
+# Native Win32 Global Hotkey Listener (Alt + Space, zero per-keystroke hook)
+# ---------------------------------------------------------------------------
+def hotkey_listener():
+    global _hk_thread_id
+    if platform.system() != "Windows":
+        return
+
+    user32 = ctypes.windll.user32
+    _hk_thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
+
+    if not user32.RegisterHotKey(None, HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE):
+        # Fallback if Alt+Space is already registered by another app
+        try:
+            import keyboard
+
+            keyboard.add_hotkey("alt+space", _on_hotkey, suppress=False)
+            keyboard.wait()
+        except Exception as exc:
+            print("[Hotkey] Error:", exc)
+        return
+
+    msg = wintypes.MSG()
+    try:
+        while not _quitting:
+            ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if ret <= 0:
+                break
+            if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+                _on_hotkey()
+    finally:
+        user32.UnregisterHotKey(None, HOTKEY_ID)
 
 
-def create_sidebar_menu():
-    """
-    Create the tray icon menu items.
-    """
-    menu_items = [
-        ("Toggle Sidebar (Alt+Space)", toggle_sidebar),
-        ("Reload Google", reload_page),
-        ("---", None),
-        ("Quit", quit_app),
-    ]
-    return menu_items
-
-
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
 def main():
-    """
-    Main entry point for the sidebar application.
-    """
-    global _window, _tray_icon, _hotkey_thread
-    
-    # Ensure storage directory exists
+    global _window, _tray_icon
+
+    _enable_dpi_awareness()
     STORAGE_PATH.mkdir(parents=True, exist_ok=True)
-    
-    # Setup webview options
-    setup_webview_options()
-    
-    # Get sidebar position
-    x, y, w, h = get_sidebar_position()
-    
-    # Create system tray icon first
-    icon_path = create_tray_icon()
-    
-    tray_menu = pystrich.Menu(create_sidebar_menu())
-    _tray_icon = pystrich.SysTrayIcon(
-        icon_path,
-        APP_TITLE,
-        menu=tray_menu
+
+    x, y, w, h = get_sidebar_geometry()
+
+    menu = pystray.Menu(
+        pystray.MenuItem(
+            "Toggle Sidebar (Alt + Space)",
+            lambda _icon, _item: toggle_sidebar(),
+            default=True,
+        ),
+        pystray.MenuItem(
+            "Auto-Show / Hide at Right Edge",
+            lambda _icon, _item: toggle_auto_hide(),
+            checked=lambda _item: _auto_hide_enabled,
+        ),
+        pystray.MenuItem("New AI Mode Chat", lambda _icon, _item: goto_home()),
+        pystray.MenuItem("Snap to Right Edge", lambda _icon, _item: snap_right()),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Quit", lambda _icon, _item: quit_app()),
     )
-    
-    # Create sidebar window with frameless, on-top style
-    _window = pywebview.create_window(
-        GOOGLE_URL,
+    _tray_icon = pystray.Icon(APP_TITLE, create_tray_image(), APP_TITLE, menu=menu)
+
+    tray_thread = threading.Thread(target=_tray_icon.run, daemon=True)
+    tray_thread.start()
+
+    initial_url = _load_initial_url()
+    api = SidebarAPI()
+    _window = webview.create_window(
         title=APP_TITLE,
-        width=SIDEBAR_WIDTH,
+        url=initial_url,
+        js_api=api,
+        width=w,
         height=h,
         x=x,
         y=y,
+        resizable=False,
         frameless=True,
+        easy_drag=False,
         on_top=True,
-        resizable=False
+        background_color="#1f1f1f",
+        text_select=True,
+        zoomable=True,
     )
-    
-    # Set up event handlers
+
     _window.events.loaded += on_loaded
-    
-    # Run tray icon in a separate thread
-    tray_thread = threading.Thread(target=_tray_icon.run, daemon=True)
-    tray_thread.start()
-    
-    # Start hotkey listener in background thread
-    _hotkey_thread = threading.Thread(target=hotkey_listener, daemon=True)
-    _hotkey_thread.start()
-    
-    # Start the webview event loop with API functions
+    _window.events.closed += on_closed
+
+    hk_thread = threading.Thread(target=hotkey_listener, daemon=True)
+    hk_thread.start()
+
+    cursor_thread = threading.Thread(target=cursor_monitor_loop, daemon=True)
+    cursor_thread.start()
+
     try:
-        pywebview.start(
-            functions={
-                'hide_sidebar_py': hide_sidebar_py,
-                'toggle_pin_py': toggle_pin_py,
-                'goto_home': goto_home,
-            },
-            debug=False
+        webview.start(
+            gui="edgechromium",
+            private_mode=False,
+            storage_path=str(STORAGE_PATH / "webdata"),
+            user_agent=USER_AGENT,
+            debug=False,
         )
     except KeyboardInterrupt:
         pass
     finally:
-        if _tray_icon:
-            _tray_icon.shutdown()
+        quit_app()
 
 
 if __name__ == "__main__":
