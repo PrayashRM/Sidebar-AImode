@@ -1,0 +1,23 @@
+# Google AI Sidebar - Python Dependencies
+# Compatible with Python 3.8+
+
+# Core WebView2 backend for native Windows web rendering
+pywebview>=4.4.0
+
+# System tray icon support
+pystrich>=0.4.0
+
+# Image manipulation for tray icon generation
+Pillow>=10.0.0
+
+# Multi-monitor detection
+screeninfo>=0.2.2
+
+# Global keyboard hotkeys (system-wide)
+keyboard>=0.13.5
+
+# PyInstaller for building standalone .exe
+pyinstaller>=6.0.0
+
+# Platform check utility
+platformdirs>=4.0.0
