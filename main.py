@@ -27,6 +27,7 @@ STORAGE_PATH = Path.home() / ".google_ai_sidebar"
 LAST_URL_FILE = STORAGE_PATH / "last_url.txt"
 SIDEBAR_WIDTH_LOGICAL = 420
 HOTKEY_ID = 1
+HOTKEY_PIN_ID = 2
 HOTKEY_DEBOUNCE_SEC = 0.2
 AUTO_HIDE_DELAY_SEC = 0.4
 OPEN_GRACE_SEC = 1.2
@@ -38,6 +39,7 @@ HIDE_COOLDOWN_SEC = 0.6
 MOD_ALT = 0x0001
 MOD_NOREPEAT = 0x4000
 VK_SPACE = 0x20
+VK_P = 0x50
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
 SW_SHOW = 5
@@ -70,10 +72,12 @@ _is_pinned = True
 _auto_hide_enabled = True
 _is_dragging = False
 _cursor_entered = False
+_sidebar_interacted = False
 _shown_at = time.monotonic()
 _hidden_at = 0.0
 _quitting = False
 _last_hotkey_ts = 0.0
+_last_pin_hotkey_ts = 0.0
 _state_lock = threading.Lock()
 
 
@@ -262,14 +266,32 @@ def _save_current_url():
 # ---------------------------------------------------------------------------
 # Sidebar control helpers (never hold _state_lock across pywebview UI calls!)
 # ---------------------------------------------------------------------------
-def show_sidebar():
+def _sync_pin_button_ui(keep_open):
+    """Update the header pill button asynchronously without blocking caller."""
+    if _window is None or _quitting:
+        return
+
+    def _run():
+        try:
+            flag = "true" if keep_open else "false"
+            _window.evaluate_js(
+                f"window.__sidebarApplyPinVisual && window.__sidebarApplyPinVisual({flag});"
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def show_sidebar(by_hover=False):
     """Show and focus the sidebar without reloading or resetting chat."""
-    global _is_visible, _cursor_entered, _shown_at
+    global _is_visible, _cursor_entered, _sidebar_interacted, _shown_at
     with _state_lock:
         if _window is None or _quitting or _is_visible:
             return
         _is_visible = True
         _cursor_entered = False
+        _sidebar_interacted = not by_hover
         _shown_at = time.monotonic()
 
     try:
@@ -283,11 +305,12 @@ def show_sidebar():
 
 def hide_sidebar():
     """Hide the sidebar while keeping the WebView2 session and chat in memory."""
-    global _is_visible, _hidden_at
+    global _is_visible, _sidebar_interacted, _hidden_at
     with _state_lock:
         if _window is None or _quitting or not _is_visible:
             return
         _is_visible = False
+        _sidebar_interacted = False
         _hidden_at = time.monotonic()
 
     try:
@@ -308,7 +331,7 @@ def toggle_sidebar():
     if currently_visible:
         hide_sidebar()
     else:
-        show_sidebar()
+        show_sidebar(by_hover=False)
 
 
 def toggle_auto_hide():
@@ -316,7 +339,9 @@ def toggle_auto_hide():
     global _auto_hide_enabled
     with _state_lock:
         _auto_hide_enabled = not _auto_hide_enabled
-        return _auto_hide_enabled
+        enabled = _auto_hide_enabled
+    _sync_pin_button_ui(not enabled)
+    return enabled
 
 
 def _on_hotkey():
@@ -327,6 +352,30 @@ def _on_hotkey():
         return
     _last_hotkey_ts = now
     toggle_sidebar()
+
+
+def _on_pin_hotkey():
+    """Debounced global hotkey callback for Alt + P (Keep Open toggle)."""
+    global _last_pin_hotkey_ts, _auto_hide_enabled
+    now = time.monotonic()
+    if now - _last_pin_hotkey_ts < HOTKEY_DEBOUNCE_SEC:
+        return
+    _last_pin_hotkey_ts = now
+
+    with _state_lock:
+        if _window is None or _quitting:
+            return
+        was_visible = _is_visible
+        if not was_visible:
+            _auto_hide_enabled = False
+            keep_open = True
+        else:
+            _auto_hide_enabled = not _auto_hide_enabled
+            keep_open = not _auto_hide_enabled
+
+    if not was_visible:
+        show_sidebar(by_hover=False)
+    _sync_pin_button_ui(keep_open)
 
 
 def goto_home():
@@ -456,6 +505,10 @@ class SidebarAPI:
         global _is_dragging
         _is_dragging = bool(dragging)
 
+    def mark_interacted(self):
+        global _sidebar_interacted
+        _sidebar_interacted = True
+
 
 # ---------------------------------------------------------------------------
 # Custom dark top bar injected into the web page (zero-lag, Trusted-Types safe)
@@ -522,14 +575,35 @@ def inject_header():
         var backBtn = makeBtn('\u2190', 'Back');
         var reloadBtn = makeBtn('\u21bb', 'Reload Page');
         var homeBtn = makeBtn('\u2726', 'New AI Mode Chat');
-        var pinBtn = makeBtn('\uD83D\uDCCD', 'Keep Open (Pin)');
-        pinBtn.style.opacity = '0.7';
+
+        var pinBtn = document.createElement('button');
+        pinBtn.type = 'button';
+        pinBtn.className = 'sidebar-btn';
+        pinBtn.style.cssText = [
+            'height: 22px; background: #2d2e30; border: 1px solid #3c4043;',
+            'border-radius: 11px; display: inline-flex; align-items: center;',
+            'justify-content: center; gap: 4px; cursor: pointer; padding: 0 8px;',
+            'margin: 0; color: #bdc1c6; font-size: 11px; font-weight: 500;',
+            'line-height: 1; white-space: nowrap;',
+        ].join(' ');
+        var pinIcon = document.createElement('span');
+        var pinLabel = document.createElement('span');
+        pinBtn.appendChild(pinIcon);
+        pinBtn.appendChild(pinLabel);
+
         function applyPinVisual(keepOpen) {
-            pinBtn.firstChild.textContent = keepOpen ? '\uD83D\uDCCC' : '\uD83D\uDCCD';
-            pinBtn.title = keepOpen ? 'Pinned Open (Click to Auto-Hide)' : 'Keep Open (Pin)';
-            pinBtn.style.opacity = keepOpen ? '1' : '0.7';
+            pinIcon.textContent = keepOpen ? '\uD83D\uDCCC' : '\uD83D\uDCCD';
+            pinLabel.textContent = keepOpen ? 'Pinned' : 'Auto';
+            pinBtn.title = keepOpen
+                ? 'Pinned open (Click or Alt+P to Auto-Hide)'
+                : 'Auto-hide on mouse leave (Click or Alt+P to Keep Open)';
+            pinBtn.style.color = keepOpen ? '#8ab4f8' : '#bdc1c6';
             pinBtn.style.borderColor = keepOpen ? '#8ab4f8' : '#3c4043';
+            pinBtn.style.background = keepOpen ? 'rgba(138, 180, 248, 0.16)' : '#2d2e30';
         }
+        window.__sidebarApplyPinVisual = applyPinVisual;
+        applyPinVisual(false);
+
         if (window.pywebview && window.pywebview.api && window.pywebview.api.get_pin_state) {
             window.pywebview.api.get_pin_state().then(applyPinVisual).catch(function () {});
         }
@@ -625,6 +699,18 @@ def inject_header():
     }
 
     mountHeader();
+
+    if (!window.__sidebarInteractionHook) {
+        window.__sidebarInteractionHook = true;
+        var markActive = function (e) {
+            if (e.target && e.target.closest && e.target.closest('[title^="Hide Sidebar"]')) return;
+            if (window.pywebview && window.pywebview.api && window.pywebview.api.mark_interacted) {
+                window.pywebview.api.mark_interacted();
+            }
+        };
+        document.addEventListener('pointerdown', markActive, true);
+        document.addEventListener('keydown', markActive, true);
+    }
 
     // Lightweight SPA guard (no expensive subtree MutationObserver)
     if (!window.__sidebarHeaderInterval) {
@@ -730,7 +816,7 @@ def cursor_monitor_loop():
                     edge_since = now
                 elif now - edge_since >= EDGE_HOVER_DELAY_SEC:
                     edge_since = None
-                    show_sidebar()
+                    show_sidebar(by_hover=True)
             else:
                 edge_since = None
 
@@ -754,14 +840,17 @@ def cursor_monitor_loop():
             continue
 
         inside = (rect.left <= pt.x <= rect.right) and (rect.top <= pt.y <= rect.bottom)
+        is_focused = user32.GetForegroundWindow() == hwnd
 
         if inside:
             _cursor_entered = True
             outside_since = None
+        elif is_focused and _sidebar_interacted:
+            # Pause auto-hide while the user is actively focused/typing inside
+            outside_since = None
         else:
             can_auto_hide = _cursor_entered or (
-                (now - _shown_at >= OPEN_GRACE_SEC)
-                and (user32.GetForegroundWindow() != hwnd)
+                (now - _shown_at >= OPEN_GRACE_SEC) and not is_focused
             )
             if can_auto_hide:
                 if outside_since is None:
@@ -776,7 +865,7 @@ def cursor_monitor_loop():
 
 
 # ---------------------------------------------------------------------------
-# Native Win32 Global Hotkey Listener (Alt + Space, zero per-keystroke hook)
+# Native Win32 Global Hotkey Listener (Alt + Space, Alt + P)
 # ---------------------------------------------------------------------------
 def hotkey_listener():
     global _hk_thread_id
@@ -786,12 +875,16 @@ def hotkey_listener():
     user32 = ctypes.windll.user32
     _hk_thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
 
-    if not user32.RegisterHotKey(None, HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE):
-        # Fallback if Alt+Space is already registered by another app
+    reg_toggle = bool(user32.RegisterHotKey(None, HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE))
+    reg_pin = bool(user32.RegisterHotKey(None, HOTKEY_PIN_ID, MOD_ALT | MOD_NOREPEAT, VK_P))
+
+    if not reg_toggle:
         try:
             import keyboard
 
             keyboard.add_hotkey("alt+space", _on_hotkey, suppress=False)
+            if not reg_pin:
+                keyboard.add_hotkey("alt+p", _on_pin_hotkey, suppress=False)
             keyboard.wait()
         except Exception as exc:
             print("[Hotkey] Error:", exc)
@@ -803,10 +896,15 @@ def hotkey_listener():
             ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
             if ret <= 0:
                 break
-            if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
-                _on_hotkey()
+            if msg.message == WM_HOTKEY:
+                if msg.wParam == HOTKEY_ID:
+                    _on_hotkey()
+                elif msg.wParam == HOTKEY_PIN_ID:
+                    _on_pin_hotkey()
     finally:
         user32.UnregisterHotKey(None, HOTKEY_ID)
+        if reg_pin:
+            user32.UnregisterHotKey(None, HOTKEY_PIN_ID)
 
 
 # ---------------------------------------------------------------------------
