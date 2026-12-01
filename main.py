@@ -99,6 +99,7 @@ _hk_thread_id = None
 _is_visible = True
 _is_pinned = True
 _auto_hide_enabled = True
+_is_resizing = False
 _settings_open = False
 _cursor_entered = False
 _sidebar_interacted = False
@@ -256,6 +257,7 @@ def save_settings(new_data, apply_live=True):
 
     if apply_live and _window is not None and not _quitting:
         _sync_pin_button_ui(not _auto_hide_enabled)
+        _sync_resizer_ui(updated["dock_side"])
         if (
             updated["dock_side"] != prev.get("dock_side")
             or updated["sidebar_width"] != prev.get("sidebar_width")
@@ -474,6 +476,23 @@ def _save_current_url():
 # ---------------------------------------------------------------------------
 # Sidebar control helpers (never hold _state_lock across pywebview UI calls!)
 # ---------------------------------------------------------------------------
+def _sync_resizer_ui(dock_side):
+    """Flip the inner-edge resize handle when dock_side changes."""
+    if _window is None or _quitting:
+        return
+
+    def _run():
+        try:
+            side_json = json.dumps(dock_side)
+            _window.evaluate_js(
+                f"window.__sidebarSyncResizer && window.__sidebarSyncResizer({side_json});"
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def _sync_pin_button_ui(keep_open):
     """Update the header pill button asynchronously without blocking caller."""
     if _window is None or _quitting:
@@ -641,6 +660,22 @@ def snap_to_edge():
         pass
 
 
+def resize_sidebar(width_logical):
+    """Live-resize sidebar width while keeping it anchored to its docked edge."""
+    _settings["sidebar_width"] = _clamp_int(width_logical, 320, 600, 420)
+    snap_to_edge()
+
+
+def finish_resize(width_logical):
+    """Persist resized width to settings.json and resume edge auto-hide."""
+    global _is_resizing
+    _is_resizing = False
+    clamped = _clamp_int(width_logical, 320, 600, 420)
+    updated = dict(_settings)
+    updated["sidebar_width"] = clamped
+    save_settings(updated, apply_live=False)
+
+
 def snap_left():
     """Alias for snap_to_edge()."""
     snap_to_edge()
@@ -734,6 +769,16 @@ class SidebarAPI:
     def set_settings_open(self, is_open):
         global _settings_open
         _settings_open = bool(is_open)
+
+    def set_resizing(self, resizing):
+        global _is_resizing
+        _is_resizing = bool(resizing)
+
+    def resize_sidebar(self, width):
+        resize_sidebar(width)
+
+    def finish_resize(self, width):
+        finish_resize(width)
 
     def mark_interacted(self):
         global _sidebar_interacted
@@ -1105,6 +1150,113 @@ def inject_header():
             }
         }
         window.__sidebarOpenSettings = toggleSettingsDrawer;
+
+        // ---- Inner-Edge Drag-to-Resize Handle ----
+        var resizer = document.getElementById('google-ai-sidebar-resizer');
+        if (!resizer) {
+            resizer = document.createElement('div');
+            resizer.id = 'google-ai-sidebar-resizer';
+            resizer.title = 'Drag to resize width';
+            resizer.style.cssText = [
+                'position: fixed; top: 32px; bottom: 0; width: 5px;',
+                'z-index: 2147483645; cursor: ew-resize; background: transparent;',
+                'transition: background 0.12s ease;',
+            ].join(' ');
+            document.body.appendChild(resizer);
+        }
+
+        var currentDockSide = 'left';
+        function syncResizerSide(side) {
+            currentDockSide = side === 'right' ? 'right' : 'left';
+            if (currentDockSide === 'right') {
+                resizer.style.left = '0';
+                resizer.style.right = 'auto';
+            } else {
+                resizer.style.right = '0';
+                resizer.style.left = 'auto';
+            }
+        }
+        window.__sidebarSyncResizer = syncResizerSide;
+        syncResizerSide('left');
+
+        if (window.pywebview && window.pywebview.api && window.pywebview.api.get_settings) {
+            window.pywebview.api.get_settings().then(function (cfg) {
+                if (cfg && cfg.dock_side) syncResizerSide(cfg.dock_side);
+            }).catch(function () {});
+        }
+
+        var resizing = false;
+        var resizeRaf = false;
+        var resizeStartSX = 0;
+        var resizeStartW = 420;
+        var resizePendingW = 420;
+        var resizeLastSentW = null;
+
+        resizer.addEventListener('mouseenter', function () {
+            if (!resizing) resizer.style.background = 'rgba(138, 180, 248, 0.45)';
+        });
+        resizer.addEventListener('mouseleave', function () {
+            if (!resizing) resizer.style.background = 'transparent';
+        });
+
+        resizer.addEventListener('pointerdown', async function (e) {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            resizer.setPointerCapture(e.pointerId);
+            resizing = true;
+            resizer.style.background = '#8ab4f8';
+            resizeStartSX = e.screenX;
+            resizeLastSentW = null;
+            if (window.pywebview && window.pywebview.api) {
+                window.pywebview.api.set_resizing(true);
+                try {
+                    var cfg = await window.pywebview.api.get_settings();
+                    if (cfg) {
+                        currentDockSide = cfg.dock_side === 'right' ? 'right' : 'left';
+                        resizeStartW = Number(cfg.sidebar_width) || 420;
+                    }
+                } catch (_) {}
+            }
+            resizePendingW = resizeStartW;
+        });
+
+        resizer.addEventListener('pointermove', function (e) {
+            if (!resizing) return;
+            var dpr = window.devicePixelRatio || 1;
+            var delta = Math.round((e.screenX - resizeStartSX) / dpr);
+            var rawW = currentDockSide === 'right' ? (resizeStartW - delta) : (resizeStartW + delta);
+            resizePendingW = Math.max(320, Math.min(600, rawW));
+            if (resizeRaf) return;
+            resizeRaf = true;
+            requestAnimationFrame(function () {
+                resizeRaf = false;
+                if (!resizing) return;
+                if (resizePendingW !== resizeLastSentW) {
+                    resizeLastSentW = resizePendingW;
+                    if (window.pywebview && window.pywebview.api && window.pywebview.api.resize_sidebar) {
+                        window.pywebview.api.resize_sidebar(resizePendingW);
+                    }
+                }
+            });
+        });
+
+        function endResize(e) {
+            if (!resizing) return;
+            resizing = false;
+            resizeRaf = false;
+            resizer.style.background = 'transparent';
+            try { resizer.releasePointerCapture(e.pointerId); } catch (_) {}
+            if (window.pywebview && window.pywebview.api && window.pywebview.api.finish_resize) {
+                window.pywebview.api.finish_resize(resizePendingW);
+            }
+            if (fieldInputs && fieldInputs.sidebar_width) {
+                fieldInputs.sidebar_width.el.value = String(resizePendingW);
+                fieldInputs.sidebar_width.valLbl.textContent = String(resizePendingW) + 'px';
+            }
+        }
+
+        resizer.addEventListener('pointerup', endResize);
+        resizer.addEventListener('pointercancel', endResize);
         pinBtn.addEventListener('click', async function () {
             try {
                 var keepOpen = await window.pywebview.api.toggle_pin();
@@ -1130,7 +1282,7 @@ def inject_header():
     // Lightweight SPA guard (no expensive subtree MutationObserver)
     if (!window.__sidebarHeaderInterval) {
         window.__sidebarHeaderInterval = window.setInterval(function () {
-            if (!document.getElementById('google-ai-sidebar-header')) {
+            if (!document.getElementById('google-ai-sidebar-header') || !document.getElementById('google-ai-sidebar-resizer')) {
                 mountHeader();
             }
         }, 1200);
@@ -1199,7 +1351,7 @@ def cursor_monitor_loop():
     edge_since = None
 
     while not _quitting:
-        if not _auto_hide_enabled or _settings_open:
+        if not _auto_hide_enabled or _is_resizing or _settings_open:
             outside_since = None
             edge_since = None
             time.sleep(0.12)
