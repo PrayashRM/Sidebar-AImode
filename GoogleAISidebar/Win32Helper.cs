@@ -22,6 +22,7 @@ public static class Win32Helper
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_FRAMECHANGED = 0x0020;
     private const uint SWP_SHOWWINDOW = 0x0040;
+    private const uint SWP_ASYNCWINDOWPOS = 0x4000;
     private const int SW_RESTORE = 9;
     private static readonly IntPtr HWND_TOPMOST = new(-1);
     private static readonly IntPtr HWND_NOTOPMOST = new(-2);
@@ -93,9 +94,6 @@ public static class Win32Helper
     public static extern bool IsWindowVisible(IntPtr hWnd);
 
     [DllImport("user32.dll")]
-    private static extern bool IsIconic(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
     [DllImport("dwmapi.dll")]
@@ -137,29 +135,37 @@ public static class Win32Helper
             _previousForegroundHwnd = fg;
     }
 
-    public static void ForceFocusWindow(IntPtr sidebarHwnd)
+    public static void ForceToFront(IntPtr sidebarHandle)
     {
-        if (sidebarHwnd == IntPtr.Zero)
+        if (sidebarHandle == IntPtr.Zero)
             return;
 
-        var fg = GetForegroundWindow();
-        if (fg == sidebarHwnd)
-            return;
+        IntPtr foregroundHwnd = GetForegroundWindow();
+        uint currentThreadId = GetCurrentThreadId();
+        uint foregroundThreadId = foregroundHwnd != IntPtr.Zero
+            ? GetWindowThreadProcessId(foregroundHwnd, out _)
+            : 0;
 
-        uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out _) : 0;
-        uint curTid = GetCurrentThreadId();
-
-        if (fgTid != 0 && fgTid != curTid)
+        bool attached = false;
+        if (foregroundHwnd != IntPtr.Zero && foregroundThreadId != 0 && foregroundThreadId != currentThreadId)
         {
-            AttachThreadInput(curTid, fgTid, true);
-            BringWindowToTop(sidebarHwnd);
-            SetForegroundWindow(sidebarHwnd);
-            AttachThreadInput(curTid, fgTid, false);
+            attached = AttachThreadInput(currentThreadId, foregroundThreadId, true);
         }
-        else
+
+        try
         {
-            BringWindowToTop(sidebarHwnd);
-            SetForegroundWindow(sidebarHwnd);
+            ShowWindow(sidebarHandle, SW_RESTORE);
+            SetWindowPos(sidebarHandle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetWindowPos(sidebarHandle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            BringWindowToTop(sidebarHandle);
+            SetForegroundWindow(sidebarHandle);
+        }
+        finally
+        {
+            if (attached)
+            {
+                AttachThreadInput(currentThreadId, foregroundThreadId, false);
+            }
         }
     }
 
@@ -173,16 +179,11 @@ public static class Win32Helper
         }
     }
 
-    public static void ForceTopmost(IntPtr hwnd)
+    public static void RaiseTopmostAsync(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero)
             return;
-        if (IsIconic(hwnd))
-            ShowWindow(hwnd, SW_RESTORE);
-        // Resetting NOTOPMOST -> TOPMOST forces DWM to place it at the very top of the Z-order
-        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-        BringWindowToTop(hwnd);
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
 
     public static Rect GetDockedBoundsDip(Window window, string dockSide, int logicalWidth, Screen? targetScreen = null)
