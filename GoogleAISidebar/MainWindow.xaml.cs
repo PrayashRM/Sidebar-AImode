@@ -24,7 +24,9 @@ public partial class MainWindow : Window
     private IntPtr _hwnd = IntPtr.Zero;
     private bool _isResizing;
     private bool _isAnimating;
+    private bool _isClosing;
     private string _pendingDockSide = "left";
+    private string? _lastKnownUrl;
 
     public event Action? SettingsChanged;
 
@@ -106,7 +108,23 @@ public partial class MainWindow : Window
 
             core.NavigationCompleted += (_, _) =>
             {
-                SettingsManager.SaveLastUrl(core.Source);
+                if (_isClosing) return;
+                try
+                {
+                    _lastKnownUrl = core.Source;
+                    SettingsManager.SaveLastUrl(_lastKnownUrl);
+                }
+                catch { }
+            };
+
+            core.SourceChanged += (_, _) =>
+            {
+                if (_isClosing) return;
+                try
+                {
+                    _lastKnownUrl = core.Source;
+                }
+                catch { }
             };
 
             core.ProcessFailed += (_, _) =>
@@ -217,10 +235,10 @@ public partial class MainWindow : Window
 
     public void HideSidebar()
     {
-        if (!IsVisible)
+        if (_isClosing || !IsVisible)
             return;
 
-        SettingsManager.SaveLastUrl(WebView.CoreWebView2?.Source);
+        SettingsManager.SaveLastUrl(_lastKnownUrl);
         _edgeTrigger.NotifyHidden();
 
         double startX = Left;
@@ -496,7 +514,8 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
-        SettingsManager.SaveLastUrl(WebView.CoreWebView2?.Source);
+        _isClosing = true;
+        SettingsManager.SaveLastUrl(_lastKnownUrl);
         _edgeTrigger.Stop();
         if (_hwnd != IntPtr.Zero)
         {
@@ -504,5 +523,13 @@ public partial class MainWindow : Window
             Win32Helper.UnregisterHotKey(_hwnd, Win32Helper.HOTKEY_PIN_ID);
         }
         _hwndSource?.RemoveHook(WndProc);
+        try
+        {
+            WebView?.Dispose();
+        }
+        catch
+        {
+            // Ignore RCW teardown exceptions on shutdown
+        }
     }
 }

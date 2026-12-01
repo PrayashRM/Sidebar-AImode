@@ -20,6 +20,12 @@ public partial class App : System.Windows.Application
     {
         base.OnStartup(e);
 
+        DispatcherUnhandledException += (_, args) =>
+        {
+            if (args.Exception is System.Runtime.InteropServices.InvalidComObjectException)
+                args.Handled = true;
+        };
+
         _singleInstanceMutex = new Mutex(initiallyOwned: true, MutexName, out bool createdNew);
         if (!createdNew)
         {
