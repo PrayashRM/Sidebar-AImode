@@ -13,7 +13,7 @@ echo Native executable not found at:
 echo   %NATIVE_EXE%
 echo Building with dotnet publish...
 cd /d "%SCRIPT_DIR%"
-"%LOCALAPPDATA%\Microsoft\dotnet\dotnet.exe" publish GoogleAISidebar\GoogleAISidebar.csproj -c Release -r win-x64 --self-contained false
+"%LOCALAPPDATA%\Microsoft\dotnet\dotnet.exe" publish GoogleAISidebar\GoogleAISidebar.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
 if errorlevel 1 (
     echo Failed to build GoogleAISidebar.
     pause
