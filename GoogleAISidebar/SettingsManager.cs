@@ -30,7 +30,7 @@ public sealed class SidebarSettings
     public void Sanitize()
     {
         DockSide = string.Equals(DockSide, "right", StringComparison.OrdinalIgnoreCase) ? "right" : "left";
-        SidebarWidth = Math.Clamp(SidebarWidth, 320, 2400);
+        SidebarWidth = Math.Clamp(SidebarWidth, 320, 1400);
         SidebarTopOffset = Math.Max(0, SidebarTopOffset);
         SidebarHeight = SidebarHeight <= 0 ? 0 : Math.Max(300, SidebarHeight);
         EdgeZone = string.Equals(EdgeZone, "full", StringComparison.OrdinalIgnoreCase) ? "full" : "middle";

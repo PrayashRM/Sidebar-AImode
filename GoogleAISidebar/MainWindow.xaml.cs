@@ -37,7 +37,10 @@ public partial class MainWindow : Window
         _edgeTrigger = new EdgeTriggerService(
             getHwnd: () => _hwnd,
             getSettings: () => SettingsManager.Current,
-            isPaused: () => _isResizing || ResizeOverlay.Visibility == Visibility.Visible || SettingsDrawer.Visibility == Visibility.Visible || _isAnimating,
+            isPaused: () => _isResizing
+                || SettingsDrawer.Visibility == Visibility.Visible
+                || ResizeOverlay.Visibility == Visibility.Visible
+                || _isAnimating,
             onShow: () => ShowSidebar(byHover: true),
             onHide: HideSidebar
         );
@@ -45,7 +48,16 @@ public partial class MainWindow : Window
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
         PreviewMouseDown += (_, _) => _edgeTrigger.NotifyInteracted();
-        PreviewKeyDown += MainWindow_PreviewKeyDown;
+        PreviewKeyDown += (_, e) =>
+        {
+            _edgeTrigger.NotifyInteracted();
+            if (ResizeOverlay.Visibility == Visibility.Visible &&
+                (e.Key == System.Windows.Input.Key.Escape || e.Key == System.Windows.Input.Key.Enter))
+            {
+                ExitResizeMode();
+                e.Handled = true;
+            }
+        };
     }
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
@@ -193,13 +205,7 @@ public partial class MainWindow : Window
 
         Win32Helper.CapturePreviousForeground(_hwnd);
 
-        var target = Win32Helper.GetDockedBoundsDip(
-            this,
-            SettingsManager.Current.DockSide,
-            SettingsManager.Current.SidebarWidth,
-            SettingsManager.Current.SidebarTopOffset,
-            SettingsManager.Current.SidebarHeight
-        );
+        var target = Win32Helper.GetDockedBoundsDip(this, SettingsManager.Current);
 
         double offscreenX = string.Equals(SettingsManager.Current.DockSide, "right", StringComparison.OrdinalIgnoreCase)
             ? target.Left + target.Width
@@ -324,13 +330,7 @@ public partial class MainWindow : Window
 
     public void ApplyDockedBounds()
     {
-        var bounds = Win32Helper.GetDockedBoundsDip(
-            this,
-            SettingsManager.Current.DockSide,
-            SettingsManager.Current.SidebarWidth,
-            SettingsManager.Current.SidebarTopOffset,
-            SettingsManager.Current.SidebarHeight
-        );
+        var bounds = Win32Helper.GetDockedBoundsDip(this, SettingsManager.Current);
         BeginAnimation(LeftProperty, null);
         Left = bounds.Left;
         Top = bounds.Top;
@@ -426,12 +426,6 @@ public partial class MainWindow : Window
         UpdateDockButtons();
     }
 
-    private void ResizeModeButton_Click(object sender, RoutedEventArgs e)
-    {
-        SettingsDrawer.Visibility = Visibility.Collapsed;
-        EnterResizeMode();
-    }
-
     private void EdgePxSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         if (EdgePxLabel is not null)
@@ -452,13 +446,12 @@ public partial class MainWindow : Window
 
     private void SaveSettingsButton_Click(object sender, RoutedEventArgs e)
     {
-        var current = SettingsManager.Current;
         var updated = new SidebarSettings
         {
             DockSide = _pendingDockSide,
-            SidebarWidth = current.SidebarWidth,
-            SidebarTopOffset = current.SidebarTopOffset,
-            SidebarHeight = current.SidebarHeight,
+            SidebarWidth = SettingsManager.Current.SidebarWidth,
+            SidebarTopOffset = SettingsManager.Current.SidebarTopOffset,
+            SidebarHeight = SettingsManager.Current.SidebarHeight,
             AutoHideEnabled = AutoHideCheck.IsChecked ?? true,
             EdgeZone = (EdgeZoneCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "middle",
             EdgeTriggerPx = (int)EdgePxSlider.Value,
@@ -493,95 +486,83 @@ public partial class MainWindow : Window
         SettingsChanged?.Invoke();
     }
 
-    private void MainWindow_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
-    {
-        _edgeTrigger.NotifyInteracted();
-        if (ResizeOverlay.Visibility == Visibility.Visible &&
-            (e.Key == System.Windows.Input.Key.Escape || e.Key == System.Windows.Input.Key.Enter))
-        {
-            ExitResizeMode();
-            e.Handled = true;
-        }
-    }
+    private void EnterResizeModeButton_Click(object sender, RoutedEventArgs e) => EnterResizeMode();
+
+    private void ExitResizeModeButton_Click(object sender, RoutedEventArgs e) => ExitResizeMode();
 
     private void EnterResizeMode()
     {
+        SettingsDrawer.Visibility = Visibility.Collapsed;
         SyncResizeHandleSide();
-        UpdateResizeSizeLabel();
+        UpdateResizeDimLabel();
+        // Hide WebView2 temporarily so WPF HwndHost airspace never covers the 3 arrow handles
+        WebView.Visibility = Visibility.Hidden;
         ResizeOverlay.Visibility = Visibility.Visible;
         Focus();
     }
 
     private void ExitResizeMode()
     {
-        ResizeOverlay.Visibility = Visibility.Collapsed;
-        PersistCurrentBounds();
-    }
-
-    private void DoneResizeButton_Click(object sender, RoutedEventArgs e) => ExitResizeMode();
-
-    private void UpdateResizeSizeLabel()
-    {
-        if (ResizeSizeLabel is not null)
-            ResizeSizeLabel.Text = $"{(int)Math.Round(Width)} × {(int)Math.Round(Height)}";
-    }
-
-    private void PersistCurrentBounds()
-    {
-        var wa = Win32Helper.GetWorkingAreaDip(this);
+        var wa = Win32Helper.GetWorkAreaDip(this);
         var updated = SettingsManager.Current.Clone();
         updated.SidebarWidth = (int)Math.Round(Width);
         updated.SidebarTopOffset = Math.Max(0, (int)Math.Round(Top - wa.Top));
-        updated.SidebarHeight = (int)Math.Round(Height);
+        updated.SidebarHeight = (int)Math.Round(Height) >= (int)Math.Round(wa.Height - 2) && updated.SidebarTopOffset == 0
+            ? 0
+            : (int)Math.Round(Height);
         SettingsManager.Save(updated);
+
+        ResizeOverlay.Visibility = Visibility.Collapsed;
+        WebView.Visibility = Visibility.Visible;
+    }
+
+    private void UpdateResizeDimLabel()
+    {
+        ResizeDimLabel.Text = $"{(int)Math.Round(Width)} × {(int)Math.Round(Height)}";
     }
 
     private void ResizeThumb_DragStarted(object sender, DragStartedEventArgs e) => _isResizing = true;
 
     private void TopResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
     {
-        var wa = Win32Helper.GetWorkingAreaDip(this);
+        var wa = Win32Helper.GetWorkAreaDip(this);
         double bottom = Top + Height;
         double newTop = Math.Clamp(Top + e.VerticalChange, wa.Top, bottom - 300);
         Top = newTop;
         Height = Math.Max(300, bottom - newTop);
-        UpdateResizeSizeLabel();
+        UpdateResizeDimLabel();
     }
 
     private void BottomResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
     {
-        var wa = Win32Helper.GetWorkingAreaDip(this);
+        var wa = Win32Helper.GetWorkAreaDip(this);
         double maxH = Math.Max(300, wa.Bottom - Top);
         Height = Math.Clamp(Height + e.VerticalChange, 300, maxH);
-        UpdateResizeSizeLabel();
+        UpdateResizeDimLabel();
     }
 
     private void SideResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
     {
-        var wa = Win32Helper.GetWorkingAreaDip(this);
+        var wa = Win32Helper.GetWorkAreaDip(this);
         double maxW = Math.Max(320, wa.Width * 0.85);
         bool isRight = string.Equals(SettingsManager.Current.DockSide, "right", StringComparison.OrdinalIgnoreCase);
 
         if (isRight)
         {
             double newW = Math.Clamp(Width - e.HorizontalChange, 320, maxW);
-            Left = wa.Left + wa.Width - newW;
             Width = newW;
+            Left = wa.Right - newW;
         }
         else
         {
             double newW = Math.Clamp(Width + e.HorizontalChange, 320, maxW);
-            Left = wa.Left;
             Width = newW;
+            Left = wa.Left;
         }
-        UpdateResizeSizeLabel();
+        UpdateResizeDimLabel();
     }
 
-    private void ResizeThumb_DragCompleted(object sender, DragCompletedEventArgs e)
-    {
-        _isResizing = false;
-        PersistCurrentBounds();
-    }
+    private void ResizeThumb_DragCompleted(object sender, DragCompletedEventArgs e) => _isResizing = false;
 
     private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
