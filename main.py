@@ -78,7 +78,10 @@ SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
 SWP_ASYNCWINDOWPOS = 0x4000
+HWND_TOPMOST = -1
+SW_RESTORE = 9
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -506,10 +509,18 @@ def _sync_pin_button_ui(keep_open):
 
 
 def show_sidebar(by_hover=False):
-    """Show and focus the sidebar without reloading or resetting chat."""
+    """Show and raise the sidebar above all background windows."""
     global _is_visible
+    hwnd = _get_hwnd()
     with _state_lock:
-        if _window is None or _quitting or _is_visible:
+        if _window is None or _quitting:
+            return
+        actually_visible = bool(
+            platform.system() == "Windows"
+            and hwnd
+            and ctypes.windll.user32.IsWindowVisible(hwnd)
+        )
+        if _is_visible and actually_visible:
             return
         _is_visible = True
 
@@ -518,8 +529,25 @@ def show_sidebar(by_hover=False):
 
     try:
         _window.show()
+        hwnd = _get_hwnd()
+        if platform.system() == "Windows" and hwnd:
+            user32 = ctypes.windll.user32
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            x, y, w, h = get_sidebar_geometry()
+            scale = _get_dpi_scale()
+            user32.SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                int(round(x * scale)),
+                int(round(y * scale)),
+                int(round(w * scale)),
+                int(round(h * scale)),
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            )
         _apply_native_window_style()
-        _focus_window_win32()
+        if not by_hover:
+            _focus_window_win32()
     except Exception:
         pass
 
@@ -527,8 +555,16 @@ def show_sidebar(by_hover=False):
 def hide_sidebar():
     """Hide the sidebar while keeping the WebView2 session and chat in memory."""
     global _is_visible
+    hwnd = _get_hwnd()
     with _state_lock:
-        if _window is None or _quitting or not _is_visible:
+        if _window is None or _quitting:
+            return
+        actually_visible = bool(
+            platform.system() == "Windows"
+            and hwnd
+            and ctypes.windll.user32.IsWindowVisible(hwnd)
+        )
+        if not _is_visible and not actually_visible:
             return
         _is_visible = False
 
@@ -544,10 +580,14 @@ def hide_sidebar():
 
 def toggle_sidebar():
     """Show/focus the sidebar if hidden, hide it if visible."""
+    hwnd = _get_hwnd()
     with _state_lock:
         if _window is None or _quitting:
             return
-        currently_visible = _is_visible
+        if platform.system() == "Windows" and hwnd:
+            currently_visible = bool(ctypes.windll.user32.IsWindowVisible(hwnd))
+        else:
+            currently_visible = _is_visible
 
     if currently_visible:
         hide_sidebar()
