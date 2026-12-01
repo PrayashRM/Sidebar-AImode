@@ -1,30 +1,22 @@
 @echo off
-REM Run script for Google AI Sidebar
-REM Usage: Double-click or run from command line
-
+REM Run script for Google AI Sidebar (Native .NET 8 WPF + WebView2)
 setlocal
 set SCRIPT_DIR=%~dp0
+set NATIVE_EXE=%SCRIPT_DIR%GoogleAISidebar\bin\Release\net8.0-windows\win-x64\publish\GoogleAISidebar.exe
 
-if exist "%SCRIPT_DIR%.venv\Scripts\python.exe" (
-    set PYTHON_EXE=%SCRIPT_DIR%.venv\Scripts\python.exe
-) else (
-    set PYTHON_EXE=python
+if exist "%NATIVE_EXE%" (
+    start "" "%NATIVE_EXE%"
+    exit /b 0
 )
 
-echo Starting Google AI Sidebar...
-echo Press Alt+Space to toggle visibility
-echo Right-click tray icon for menu options
-echo.
-
+echo Native executable not found at:
+echo   %NATIVE_EXE%
+echo Building with dotnet publish...
 cd /d "%SCRIPT_DIR%"
-"%PYTHON_EXE%" main.py
-
+"%LOCALAPPDATA%\Microsoft\dotnet\dotnet.exe" publish GoogleAISidebar\GoogleAISidebar.csproj -c Release -r win-x64 --self-contained false
 if errorlevel 1 (
-    echo.
-    echo ============================================
-    echo Failed to start Google AI Sidebar
-    echo Make sure Python and dependencies are installed
-    echo Run: pip install -r requirements.txt
-    echo ============================================
+    echo Failed to build GoogleAISidebar.
     pause
+    exit /b 1
 )
+start "" "%NATIVE_EXE%"
