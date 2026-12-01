@@ -190,9 +190,12 @@ public partial class MainWindow : Window
         Height = target.Height;
         Left = offscreenX;
 
+        Topmost = false;
+        Topmost = true;
         Show();
         Win32Helper.ApplyToolWindowAndDarkStyle(this);
         Win32Helper.ForceToFront(_hwnd);
+        Activate();
         _edgeTrigger.NotifyShown(interacted: !byHover);
 
         _isAnimating = true;
@@ -204,6 +207,8 @@ public partial class MainWindow : Window
         {
             _isAnimating = false;
             Left = target.Left;
+            Topmost = true;
+            Win32Helper.ForceToFront(_hwnd);
             if (!byHover)
                 await FocusPromptInputAsync();
         };
