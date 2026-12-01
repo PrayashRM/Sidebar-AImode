@@ -10,6 +10,8 @@ public sealed class SidebarSettings
 
     public string DockSide { get; set; } = "left";
     public int SidebarWidth { get; set; } = 420;
+    public int SidebarTopOffset { get; set; } = 0;
+    public int SidebarHeight { get; set; } = 0;
     public bool AutoHideEnabled { get; set; } = true;
     public string EdgeZone { get; set; } = "middle";
     public int EdgeTriggerPx { get; set; } = 5;
@@ -28,7 +30,9 @@ public sealed class SidebarSettings
     public void Sanitize()
     {
         DockSide = string.Equals(DockSide, "right", StringComparison.OrdinalIgnoreCase) ? "right" : "left";
-        SidebarWidth = Math.Clamp(SidebarWidth, 320, 600);
+        SidebarWidth = Math.Clamp(SidebarWidth, 320, 2400);
+        SidebarTopOffset = Math.Max(0, SidebarTopOffset);
+        SidebarHeight = SidebarHeight <= 0 ? 0 : Math.Max(300, SidebarHeight);
         EdgeZone = string.Equals(EdgeZone, "full", StringComparison.OrdinalIgnoreCase) ? "full" : "middle";
         EdgeTriggerPx = Math.Clamp(EdgeTriggerPx, 2, 12);
         HoverOpenDelayMs = Math.Clamp(HoverOpenDelayMs, 20, 300);

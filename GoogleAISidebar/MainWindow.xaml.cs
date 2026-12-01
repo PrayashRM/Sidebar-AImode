@@ -37,7 +37,7 @@ public partial class MainWindow : Window
         _edgeTrigger = new EdgeTriggerService(
             getHwnd: () => _hwnd,
             getSettings: () => SettingsManager.Current,
-            isPaused: () => _isResizing || SettingsDrawer.Visibility == Visibility.Visible || _isAnimating,
+            isPaused: () => _isResizing || ResizeOverlay.Visibility == Visibility.Visible || SettingsDrawer.Visibility == Visibility.Visible || _isAnimating,
             onShow: () => ShowSidebar(byHover: true),
             onHide: HideSidebar
         );
@@ -45,7 +45,7 @@ public partial class MainWindow : Window
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
         PreviewMouseDown += (_, _) => _edgeTrigger.NotifyInteracted();
-        PreviewKeyDown += (_, _) => _edgeTrigger.NotifyInteracted();
+        PreviewKeyDown += MainWindow_PreviewKeyDown;
     }
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
@@ -196,7 +196,9 @@ public partial class MainWindow : Window
         var target = Win32Helper.GetDockedBoundsDip(
             this,
             SettingsManager.Current.DockSide,
-            SettingsManager.Current.SidebarWidth
+            SettingsManager.Current.SidebarWidth,
+            SettingsManager.Current.SidebarTopOffset,
+            SettingsManager.Current.SidebarHeight
         );
 
         double offscreenX = string.Equals(SettingsManager.Current.DockSide, "right", StringComparison.OrdinalIgnoreCase)
@@ -325,7 +327,9 @@ public partial class MainWindow : Window
         var bounds = Win32Helper.GetDockedBoundsDip(
             this,
             SettingsManager.Current.DockSide,
-            SettingsManager.Current.SidebarWidth
+            SettingsManager.Current.SidebarWidth,
+            SettingsManager.Current.SidebarTopOffset,
+            SettingsManager.Current.SidebarHeight
         );
         BeginAnimation(LeftProperty, null);
         Left = bounds.Left;
@@ -336,7 +340,7 @@ public partial class MainWindow : Window
 
     private void SyncResizeHandleSide()
     {
-        ResizeThumb.HorizontalAlignment = string.Equals(SettingsManager.Current.DockSide, "right", StringComparison.OrdinalIgnoreCase)
+        SideResizeThumb.HorizontalAlignment = string.Equals(SettingsManager.Current.DockSide, "right", StringComparison.OrdinalIgnoreCase)
             ? System.Windows.HorizontalAlignment.Left
             : System.Windows.HorizontalAlignment.Right;
     }
@@ -363,8 +367,6 @@ public partial class MainWindow : Window
     {
         _pendingDockSide = cfg.DockSide;
         UpdateDockButtons();
-        WidthSlider.Value = cfg.SidebarWidth;
-        WidthLabel.Text = $"{cfg.SidebarWidth}px";
         AutoHideCheck.IsChecked = cfg.AutoHideEnabled;
         EdgeZoneCombo.SelectedIndex = cfg.EdgeZone == "full" ? 1 : 0;
         EdgePxSlider.Value = cfg.EdgeTriggerPx;
@@ -424,10 +426,10 @@ public partial class MainWindow : Window
         UpdateDockButtons();
     }
 
-    private void WidthSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    private void ResizeModeButton_Click(object sender, RoutedEventArgs e)
     {
-        if (WidthLabel is not null)
-            WidthLabel.Text = $"{(int)e.NewValue}px";
+        SettingsDrawer.Visibility = Visibility.Collapsed;
+        EnterResizeMode();
     }
 
     private void EdgePxSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -450,10 +452,13 @@ public partial class MainWindow : Window
 
     private void SaveSettingsButton_Click(object sender, RoutedEventArgs e)
     {
+        var current = SettingsManager.Current;
         var updated = new SidebarSettings
         {
             DockSide = _pendingDockSide,
-            SidebarWidth = (int)WidthSlider.Value,
+            SidebarWidth = current.SidebarWidth,
+            SidebarTopOffset = current.SidebarTopOffset,
+            SidebarHeight = current.SidebarHeight,
             AutoHideEnabled = AutoHideCheck.IsChecked ?? true,
             EdgeZone = (EdgeZoneCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "middle",
             EdgeTriggerPx = (int)EdgePxSlider.Value,
@@ -488,28 +493,94 @@ public partial class MainWindow : Window
         SettingsChanged?.Invoke();
     }
 
+    private void MainWindow_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        _edgeTrigger.NotifyInteracted();
+        if (ResizeOverlay.Visibility == Visibility.Visible &&
+            (e.Key == System.Windows.Input.Key.Escape || e.Key == System.Windows.Input.Key.Enter))
+        {
+            ExitResizeMode();
+            e.Handled = true;
+        }
+    }
+
+    private void EnterResizeMode()
+    {
+        SyncResizeHandleSide();
+        UpdateResizeSizeLabel();
+        ResizeOverlay.Visibility = Visibility.Visible;
+        Focus();
+    }
+
+    private void ExitResizeMode()
+    {
+        ResizeOverlay.Visibility = Visibility.Collapsed;
+        PersistCurrentBounds();
+    }
+
+    private void DoneResizeButton_Click(object sender, RoutedEventArgs e) => ExitResizeMode();
+
+    private void UpdateResizeSizeLabel()
+    {
+        if (ResizeSizeLabel is not null)
+            ResizeSizeLabel.Text = $"{(int)Math.Round(Width)} × {(int)Math.Round(Height)}";
+    }
+
+    private void PersistCurrentBounds()
+    {
+        var wa = Win32Helper.GetWorkingAreaDip(this);
+        var updated = SettingsManager.Current.Clone();
+        updated.SidebarWidth = (int)Math.Round(Width);
+        updated.SidebarTopOffset = Math.Max(0, (int)Math.Round(Top - wa.Top));
+        updated.SidebarHeight = (int)Math.Round(Height);
+        SettingsManager.Save(updated);
+    }
+
     private void ResizeThumb_DragStarted(object sender, DragStartedEventArgs e) => _isResizing = true;
 
-    private void ResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
+    private void TopResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
     {
-        bool isRight = string.Equals(SettingsManager.Current.DockSide, "right", StringComparison.OrdinalIgnoreCase);
-        double proposed = isRight ? Width - e.HorizontalChange : Width + e.HorizontalChange;
-        int clamped = Math.Clamp((int)Math.Round(proposed), 320, 600);
+        var wa = Win32Helper.GetWorkingAreaDip(this);
+        double bottom = Top + Height;
+        double newTop = Math.Clamp(Top + e.VerticalChange, wa.Top, bottom - 300);
+        Top = newTop;
+        Height = Math.Max(300, bottom - newTop);
+        UpdateResizeSizeLabel();
+    }
 
-        var updated = SettingsManager.Current.Clone();
-        updated.SidebarWidth = clamped;
-        SettingsManager.Save(updated);
-        ApplyDockedBounds();
+    private void BottomResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        var wa = Win32Helper.GetWorkingAreaDip(this);
+        double maxH = Math.Max(300, wa.Bottom - Top);
+        Height = Math.Clamp(Height + e.VerticalChange, 300, maxH);
+        UpdateResizeSizeLabel();
+    }
+
+    private void SideResizeThumb_DragDelta(object sender, DragDeltaEventArgs e)
+    {
+        var wa = Win32Helper.GetWorkingAreaDip(this);
+        double maxW = Math.Max(320, wa.Width * 0.85);
+        bool isRight = string.Equals(SettingsManager.Current.DockSide, "right", StringComparison.OrdinalIgnoreCase);
+
+        if (isRight)
+        {
+            double newW = Math.Clamp(Width - e.HorizontalChange, 320, maxW);
+            Left = wa.Left + wa.Width - newW;
+            Width = newW;
+        }
+        else
+        {
+            double newW = Math.Clamp(Width + e.HorizontalChange, 320, maxW);
+            Left = wa.Left;
+            Width = newW;
+        }
+        UpdateResizeSizeLabel();
     }
 
     private void ResizeThumb_DragCompleted(object sender, DragCompletedEventArgs e)
     {
         _isResizing = false;
-        if (SettingsDrawer.Visibility == Visibility.Visible)
-        {
-            WidthSlider.Value = SettingsManager.Current.SidebarWidth;
-            WidthLabel.Text = $"{SettingsManager.Current.SidebarWidth}px";
-        }
+        PersistCurrentBounds();
     }
 
     private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
