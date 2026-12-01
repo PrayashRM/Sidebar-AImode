@@ -22,8 +22,9 @@ public static class Win32Helper
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_FRAMECHANGED = 0x0020;
     private const uint SWP_SHOWWINDOW = 0x0040;
-    private const uint SWP_ASYNCWINDOWPOS = 0x4000;
+    private const int SW_RESTORE = 9;
     private static readonly IntPtr HWND_TOPMOST = new(-1);
+    private static readonly IntPtr HWND_NOTOPMOST = new(-2);
 
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
@@ -90,6 +91,12 @@ public static class Win32Helper
 
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
@@ -166,11 +173,16 @@ public static class Win32Helper
         }
     }
 
-    public static void RaiseTopmostAsync(IntPtr hwnd)
+    public static void ForceTopmost(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero)
             return;
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        if (IsIconic(hwnd))
+            ShowWindow(hwnd, SW_RESTORE);
+        // Resetting NOTOPMOST -> TOPMOST forces DWM to place it at the very top of the Z-order
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        BringWindowToTop(hwnd);
     }
 
     public static Rect GetDockedBoundsDip(Window window, string dockSide, int logicalWidth, Screen? targetScreen = null)

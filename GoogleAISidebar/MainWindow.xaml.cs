@@ -191,8 +191,10 @@ public partial class MainWindow : Window
         Left = offscreenX;
 
         Show();
+        Topmost = false;
+        Topmost = true;
         Win32Helper.ApplyToolWindowAndDarkStyle(this);
-        Win32Helper.RaiseTopmostAsync(_hwnd);
+        Win32Helper.ForceTopmost(_hwnd);
         _edgeTrigger.NotifyShown(interacted: !byHover);
 
         _isAnimating = true;
@@ -204,6 +206,7 @@ public partial class MainWindow : Window
         {
             _isAnimating = false;
             Left = target.Left;
+            Win32Helper.ForceTopmost(_hwnd);
             if (!byHover)
             {
                 Win32Helper.ForceFocusWindow(_hwnd);
