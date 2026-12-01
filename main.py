@@ -17,6 +17,8 @@ import pystray
 import webview
 from PIL import Image, ImageDraw
 
+from edge_trigger import EdgeTriggerMonitor
+
 if platform.system() == "Windows":
     import winreg
     from ctypes import wintypes
@@ -35,18 +37,14 @@ STARTUP_REG_NAME = "GoogleAI_Sidebar"
 HOTKEY_ID = 1
 HOTKEY_PIN_ID = 2
 HOTKEY_DEBOUNCE_SEC = 0.2
-OPEN_GRACE_SEC = 1.2
-EDGE_VERTICAL_TOP_RATIO = 0.20
-EDGE_VERTICAL_BOTTOM_RATIO = 0.80
-HIDE_COOLDOWN_SEC = 0.6
 
 DEFAULT_SETTINGS = {
     "dock_side": "left",
     "sidebar_width": 420,
     "auto_hide_enabled": True,
     "edge_zone": "middle",
-    "edge_trigger_px": 3,
-    "hover_open_delay_ms": 90,
+    "edge_trigger_px": 5,
+    "hover_open_delay_ms": 60,
     "leave_hide_delay_ms": 400,
     "pause_while_focused": True,
     "toggle_hotkey": "alt+space",
@@ -101,15 +99,12 @@ _is_pinned = True
 _auto_hide_enabled = True
 _is_resizing = False
 _settings_open = False
-_cursor_entered = False
-_sidebar_interacted = False
-_shown_at = time.monotonic()
-_hidden_at = 0.0
 _quitting = False
 _last_hotkey_ts = 0.0
 _last_pin_hotkey_ts = 0.0
 _state_lock = threading.Lock()
 _settings = dict(DEFAULT_SETTINGS)
+_edge_monitor = None
 
 
 # ---------------------------------------------------------------------------
@@ -132,8 +127,8 @@ def _sanitize_settings(raw):
     merged["sidebar_width"] = _clamp_int(merged.get("sidebar_width"), 320, 600, 420)
     merged["auto_hide_enabled"] = bool(merged.get("auto_hide_enabled", True))
     merged["edge_zone"] = "full" if str(merged.get("edge_zone")).lower() == "full" else "middle"
-    merged["edge_trigger_px"] = _clamp_int(merged.get("edge_trigger_px"), 2, 10, 3)
-    merged["hover_open_delay_ms"] = _clamp_int(merged.get("hover_open_delay_ms"), 30, 300, 90)
+    merged["edge_trigger_px"] = _clamp_int(merged.get("edge_trigger_px"), 2, 10, 5)
+    merged["hover_open_delay_ms"] = _clamp_int(merged.get("hover_open_delay_ms"), 20, 300, 60)
     merged["leave_hide_delay_ms"] = _clamp_int(merged.get("leave_hide_delay_ms"), 150, 1000, 400)
     merged["pause_while_focused"] = bool(merged.get("pause_while_focused", True))
 
@@ -512,18 +507,17 @@ def _sync_pin_button_ui(keep_open):
 
 def show_sidebar(by_hover=False):
     """Show and focus the sidebar without reloading or resetting chat."""
-    global _is_visible, _cursor_entered, _sidebar_interacted, _shown_at
+    global _is_visible
     with _state_lock:
         if _window is None or _quitting or _is_visible:
             return
         _is_visible = True
-        _cursor_entered = False
-        _sidebar_interacted = not by_hover
-        _shown_at = time.monotonic()
+
+    if _edge_monitor is not None:
+        _edge_monitor.notify_shown(interacted=not by_hover)
 
     try:
         _window.show()
-        _shown_at = time.monotonic()
         _apply_native_window_style()
         _focus_window_win32()
     except Exception:
@@ -532,17 +526,17 @@ def show_sidebar(by_hover=False):
 
 def hide_sidebar():
     """Hide the sidebar while keeping the WebView2 session and chat in memory."""
-    global _is_visible, _sidebar_interacted, _hidden_at
+    global _is_visible
     with _state_lock:
         if _window is None or _quitting or not _is_visible:
             return
         _is_visible = False
-        _sidebar_interacted = False
-        _hidden_at = time.monotonic()
+
+    if _edge_monitor is not None:
+        _edge_monitor.notify_hidden()
 
     try:
         _window.hide()
-        _hidden_at = time.monotonic()
     except Exception:
         pass
     threading.Thread(target=_save_current_url, daemon=True).start()
@@ -781,8 +775,8 @@ class SidebarAPI:
         finish_resize(width)
 
     def mark_interacted(self):
-        global _sidebar_interacted
-        _sidebar_interacted = True
+        if _edge_monitor is not None:
+            _edge_monitor.notify_interacted()
 
 
 # ---------------------------------------------------------------------------
@@ -1309,18 +1303,6 @@ def on_closed():
     quit_app()
 
 
-# ---------------------------------------------------------------------------
-# Edge-hover auto-show & auto-hide monitor
-# ---------------------------------------------------------------------------
-def _get_work_area_rect(user32):
-    """Return physical (left, top, right, bottom) of the primary work area."""
-    rect = wintypes.RECT()
-    SPI_GETWORKAREA = 0x0030
-    if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
-        return rect.left, rect.top, rect.right, rect.bottom
-    return None
-
-
 def open_settings_panel():
     """Show the sidebar and open the in-app Settings drawer."""
     if not _is_visible:
@@ -1336,129 +1318,6 @@ def open_settings_panel():
             pass
 
     threading.Thread(target=_open, daemon=True).start()
-
-
-def cursor_monitor_loop():
-    """Show sidebar when cursor touches configured edge; hide on leave."""
-    global _cursor_entered, _is_visible
-    if platform.system() != "Windows":
-        return
-
-    user32 = ctypes.windll.user32
-    pt = wintypes.POINT()
-    rect = wintypes.RECT()
-    outside_since = None
-    edge_since = None
-
-    while not _quitting:
-        if not _auto_hide_enabled or _is_resizing or _settings_open:
-            outside_since = None
-            edge_since = None
-            time.sleep(0.12)
-            continue
-
-        try:
-            got_pt = user32.GetCursorPos(ctypes.byref(pt))
-        except Exception:
-            time.sleep(0.12)
-            continue
-
-        if not got_pt:
-            time.sleep(0.12)
-            continue
-
-        hwnd = _get_hwnd()
-        if hwnd:
-            actually_visible = bool(user32.IsWindowVisible(hwnd))
-            if actually_visible != _is_visible:
-                _is_visible = actually_visible
-
-        now = time.monotonic()
-        scale = _get_dpi_scale()
-        edge_px = max(2, int(round(_settings.get("edge_trigger_px", 3) * scale)))
-        hover_delay = _settings.get("hover_open_delay_ms", 90) / 1000.0
-        leave_delay = _settings.get("leave_hide_delay_ms", 400) / 1000.0
-        dock_side = _settings.get("dock_side", "left")
-        edge_zone = _settings.get("edge_zone", "middle")
-        pause_focused = _settings.get("pause_while_focused", True)
-
-        # When hidden: touching the configured edge brings it back
-        if not _is_visible:
-            outside_since = None
-            if now - _hidden_at < HIDE_COOLDOWN_SEC:
-                edge_since = None
-                time.sleep(0.05)
-                continue
-
-            work = _get_work_area_rect(user32)
-            if work:
-                w_left, w_top, w_right, w_bottom = work
-                work_h = w_bottom - w_top
-                if edge_zone == "full":
-                    band_top = w_top
-                    band_bottom = w_bottom + 120
-                else:
-                    band_top = w_top + int(round(work_h * EDGE_VERTICAL_TOP_RATIO))
-                    band_bottom = w_top + int(round(work_h * EDGE_VERTICAL_BOTTOM_RATIO))
-
-                if dock_side == "right":
-                    x_hit = w_right - edge_px <= pt.x <= w_right
-                else:
-                    x_hit = w_left <= pt.x <= w_left + edge_px
-                at_edge = x_hit and (band_top <= pt.y <= band_bottom)
-            else:
-                at_edge = False
-
-            if at_edge:
-                if edge_since is None:
-                    edge_since = now
-                elif now - edge_since >= hover_delay:
-                    edge_since = None
-                    show_sidebar(by_hover=True)
-            else:
-                edge_since = None
-
-            time.sleep(0.03)
-            continue
-
-        # When visible: leaving sidebar bounds for leave_delay hides it
-        edge_since = None
-        if not hwnd:
-            time.sleep(0.12)
-            continue
-
-        try:
-            got_rect = user32.GetWindowRect(hwnd, ctypes.byref(rect))
-        except Exception:
-            time.sleep(0.12)
-            continue
-
-        if not got_rect or (rect.right - rect.left) <= 0:
-            time.sleep(0.12)
-            continue
-
-        inside = (rect.left <= pt.x <= rect.right) and (rect.top <= pt.y <= rect.bottom)
-        is_focused = user32.GetForegroundWindow() == hwnd
-
-        if inside:
-            _cursor_entered = True
-            outside_since = None
-        elif pause_focused and is_focused and _sidebar_interacted:
-            outside_since = None
-        else:
-            can_auto_hide = _cursor_entered or (
-                (now - _shown_at >= OPEN_GRACE_SEC) and not is_focused
-            )
-            if can_auto_hide:
-                if outside_since is None:
-                    outside_since = now
-                elif now - outside_since >= leave_delay:
-                    outside_since = None
-                    hide_sidebar()
-            else:
-                outside_since = None
-
-        time.sleep(0.06)
 
 
 # ---------------------------------------------------------------------------
@@ -1550,7 +1409,7 @@ def _acquire_single_instance():
 
 
 def main():
-    global _window, _tray_icon, _is_visible
+    global _window, _tray_icon, _is_visible, _edge_monitor
 
     if not _acquire_single_instance():
         print("[Sidebar] Already running; focused existing instance.")
@@ -1613,8 +1472,17 @@ def main():
     hk_thread = threading.Thread(target=hotkey_listener, daemon=True)
     hk_thread.start()
 
-    cursor_thread = threading.Thread(target=cursor_monitor_loop, daemon=True)
-    cursor_thread.start()
+    _edge_monitor = EdgeTriggerMonitor(
+        get_hwnd=_get_hwnd,
+        get_dpi_scale=_get_dpi_scale,
+        get_config=lambda: dict(_settings, auto_hide_enabled=_auto_hide_enabled),
+        is_paused=lambda: _is_resizing or _settings_open,
+        is_quitting=lambda: _quitting,
+        on_show=lambda: show_sidebar(by_hover=True),
+        on_hide=hide_sidebar,
+    )
+    _edge_monitor.set_initial_visible(_is_visible)
+    _edge_monitor.start()
 
     try:
         webview.start(
