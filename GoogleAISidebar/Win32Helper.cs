@@ -186,7 +186,7 @@ public static class Win32Helper
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
 
-    public static Rect GetWorkAreaDip(Window window, Screen? targetScreen = null)
+    public static Rect GetWorkingAreaDip(Window window, Screen? targetScreen = null)
     {
         var screen = targetScreen ?? Screen.FromPoint(System.Windows.Forms.Cursor.Position);
         var wa = screen.WorkingArea;
@@ -204,26 +204,27 @@ public static class Win32Helper
         return new Rect(wa.Left / scaleX, wa.Top / scaleY, wa.Width / scaleX, wa.Height / scaleY);
     }
 
-    public static Rect GetDockedBoundsDip(Window window, SidebarSettings cfg, Screen? targetScreen = null)
+    public static Rect GetDockedBoundsDip(
+        Window window,
+        string dockSide,
+        int logicalWidth,
+        int topOffset = 0,
+        int logicalHeight = 0,
+        Screen? targetScreen = null)
     {
-        var wa = GetWorkAreaDip(window, targetScreen);
+        var wa = GetWorkingAreaDip(window, targetScreen);
 
         double maxW = Math.Max(320, wa.Width * 0.85);
-        double clampedW = Math.Clamp(cfg.SidebarWidth, 320, maxW);
-
-        double maxTopOffset = Math.Max(0, wa.Height - 300);
-        double topOffset = Math.Clamp(cfg.SidebarTopOffset, 0, maxTopOffset);
-
-        double maxH = Math.Max(300, wa.Height - topOffset);
-        double targetH = cfg.SidebarHeight <= 0
-            ? maxH
-            : Math.Clamp(cfg.SidebarHeight, 300, maxH);
-
-        double x = string.Equals(cfg.DockSide, "right", StringComparison.OrdinalIgnoreCase)
+        double clampedW = Math.Clamp(logicalWidth, 320, maxW);
+        double x = string.Equals(dockSide, "right", StringComparison.OrdinalIgnoreCase)
             ? wa.Left + wa.Width - clampedW
             : wa.Left;
 
-        return new Rect(x, wa.Top + topOffset, clampedW, targetH);
+        double clampedTopOffset = Math.Clamp(topOffset, 0, Math.Max(0, wa.Height - 300));
+        double maxH = wa.Height - clampedTopOffset;
+        double clampedH = logicalHeight <= 0 ? maxH : Math.Clamp(logicalHeight, 300, maxH);
+
+        return new Rect(x, wa.Top + clampedTopOffset, clampedW, clampedH);
     }
 
     public static bool TryParseHotkey(string spec, out uint modifiers, out uint vk)

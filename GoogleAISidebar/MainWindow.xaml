@@ -193,11 +193,11 @@
                             <Grid Margin="0,0,0,12">
                                 <TextBlock Text="Sidebar Size" Foreground="#E8EAED" FontSize="12" VerticalAlignment="Center" />
                                 <Button HorizontalAlignment="Right"
+                                        Content="Resize Sidebar"
                                         Style="{StaticResource HeaderButtonStyle}"
                                         Padding="10,5"
                                         FontSize="12"
-                                        Content="↔ Resize Sidebar"
-                                        Click="EnterResizeModeButton_Click" />
+                                        Click="ResizeSidebarButton_Click" />
                             </Grid>
 
                             <Separator Background="#2D2E30" Margin="0,0,0,12" />
@@ -324,117 +324,114 @@
                 </Grid>
             </Border>
 
-            <!-- 3-Side Interactive Resize Overlay -->
-            <Grid x:Name="ResizeOverlay" Visibility="Collapsed" Background="#16181C">
-                <Border BorderBrush="#8AB4F8" BorderThickness="1.5" IsHitTestVisible="False" />
+        </Grid>
 
-                <!-- Center Status & Done Card -->
-                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <TextBlock x:Name="ResizeDimLabel"
-                               Text="420 × 752"
-                               Foreground="#FFFFFF"
-                               FontSize="20"
-                               FontWeight="SemiBold"
-                               HorizontalAlignment="Center"
-                               Margin="0,0,0,6" />
-                    <TextBlock Text="Drag the arrows on the 3 sides to resize"
-                               Foreground="#9AA0A6"
+        <!-- Interactive 3-Side Resize Mode Overlay -->
+        <Grid x:Name="ResizeOverlay"
+              Grid.RowSpan="2"
+              Background="#E61A1B1E"
+              Visibility="Collapsed">
+            <Border BorderBrush="#8AB4F8" BorderThickness="2" IsHitTestVisible="False" />
+
+            <!-- Center instructions & Done button -->
+            <Border HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    Background="#23252A"
+                    BorderBrush="#3C4043"
+                    BorderThickness="1"
+                    CornerRadius="10"
+                    Padding="18,14">
+                <StackPanel HorizontalAlignment="Center">
+                    <TextBlock Text="Drag the arrows on any side to resize"
+                               Foreground="#E8EAED"
                                FontSize="12"
                                HorizontalAlignment="Center"
-                               Margin="0,0,0,14" />
-                    <Button Content="✓ Done Resizing"
-                            HorizontalAlignment="Center"
+                               Margin="0,0,0,6" />
+                    <TextBlock x:Name="ResizeDimensionsText"
+                               Text="420 × 752"
+                               Foreground="#8AB4F8"
+                               FontSize="16"
+                               FontWeight="SemiBold"
+                               HorizontalAlignment="Center"
+                               Margin="0,0,0,12" />
+                    <Button Content="Done"
                             Background="#8AB4F8"
                             Foreground="#1A1B1E"
                             BorderThickness="0"
-                            Padding="16,8"
+                            Padding="18,6"
                             FontSize="12"
                             FontWeight="SemiBold"
                             Cursor="Hand"
-                            Click="ExitResizeModeButton_Click" />
+                            HorizontalAlignment="Center"
+                            Click="DoneResizingButton_Click" />
                 </StackPanel>
+            </Border>
 
-                <!-- Top Edge Arrow Handle -->
-                <Thumb x:Name="TopResizeThumb"
-                       Width="44" Height="22"
-                       Margin="0,4,0,0"
-                       HorizontalAlignment="Center"
-                       VerticalAlignment="Top"
-                       Cursor="SizeNS"
-                       DragStarted="ResizeThumb_DragStarted"
-                       DragDelta="TopResizeThumb_DragDelta"
-                       DragCompleted="ResizeThumb_DragCompleted">
-                    <Thumb.Template>
-                        <ControlTemplate TargetType="Thumb">
-                            <Border x:Name="Bd" Background="#2D2E30" BorderBrush="#8AB4F8" BorderThickness="1" CornerRadius="11">
-                                <TextBlock Text="↕" Foreground="#8AB4F8" FontSize="13" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="Bd" Property="Background" Value="#3C4043" />
-                                </Trigger>
-                                <Trigger Property="IsDragging" Value="True">
-                                    <Setter TargetName="Bd" Property="Background" Value="#8AB4F8" />
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Thumb.Template>
-                </Thumb>
+            <!-- Top Edge Arrow Handle -->
+            <Thumb x:Name="TopResizeThumb"
+                   HorizontalAlignment="Center"
+                   VerticalAlignment="Top"
+                   Margin="0,6,0,0"
+                   Cursor="SizeNS"
+                   DragDelta="TopResizeThumb_DragDelta"
+                   DragCompleted="AnyResizeThumb_DragCompleted">
+                <Thumb.Template>
+                    <ControlTemplate TargetType="Thumb">
+                        <Border x:Name="Bd" Background="#2D2E30" BorderBrush="#8AB4F8" BorderThickness="1" CornerRadius="10" Padding="12,3">
+                            <TextBlock Text="↕" Foreground="#8AB4F8" FontSize="13" FontWeight="Bold" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#3C4043" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Thumb.Template>
+            </Thumb>
 
-                <!-- Bottom Edge Arrow Handle -->
-                <Thumb x:Name="BottomResizeThumb"
-                       Width="44" Height="22"
-                       Margin="0,0,0,4"
-                       HorizontalAlignment="Center"
-                       VerticalAlignment="Bottom"
-                       Cursor="SizeNS"
-                       DragStarted="ResizeThumb_DragStarted"
-                       DragDelta="BottomResizeThumb_DragDelta"
-                       DragCompleted="ResizeThumb_DragCompleted">
-                    <Thumb.Template>
-                        <ControlTemplate TargetType="Thumb">
-                            <Border x:Name="Bd" Background="#2D2E30" BorderBrush="#8AB4F8" BorderThickness="1" CornerRadius="11">
-                                <TextBlock Text="↕" Foreground="#8AB4F8" FontSize="13" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="Bd" Property="Background" Value="#3C4043" />
-                                </Trigger>
-                                <Trigger Property="IsDragging" Value="True">
-                                    <Setter TargetName="Bd" Property="Background" Value="#8AB4F8" />
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Thumb.Template>
-                </Thumb>
+            <!-- Bottom Edge Arrow Handle -->
+            <Thumb x:Name="BottomResizeThumb"
+                   HorizontalAlignment="Center"
+                   VerticalAlignment="Bottom"
+                   Margin="0,0,0,6"
+                   Cursor="SizeNS"
+                   DragDelta="BottomResizeThumb_DragDelta"
+                   DragCompleted="AnyResizeThumb_DragCompleted">
+                <Thumb.Template>
+                    <ControlTemplate TargetType="Thumb">
+                        <Border x:Name="Bd" Background="#2D2E30" BorderBrush="#8AB4F8" BorderThickness="1" CornerRadius="10" Padding="12,3">
+                            <TextBlock Text="↕" Foreground="#8AB4F8" FontSize="13" FontWeight="Bold" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#3C4043" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Thumb.Template>
+            </Thumb>
 
-                <!-- Inner Side Edge Arrow Handle (Right when docked Left, Left when docked Right) -->
-                <Thumb x:Name="SideResizeThumb"
-                       Width="22" Height="44"
-                       Margin="4,0"
-                       HorizontalAlignment="Right"
-                       VerticalAlignment="Center"
-                       Cursor="SizeWE"
-                       DragStarted="ResizeThumb_DragStarted"
-                       DragDelta="SideResizeThumb_DragDelta"
-                       DragCompleted="ResizeThumb_DragCompleted">
-                    <Thumb.Template>
-                        <ControlTemplate TargetType="Thumb">
-                            <Border x:Name="Bd" Background="#2D2E30" BorderBrush="#8AB4F8" BorderThickness="1" CornerRadius="11">
-                                <TextBlock Text="↔" Foreground="#8AB4F8" FontSize="13" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="Bd" Property="Background" Value="#3C4043" />
-                                </Trigger>
-                                <Trigger Property="IsDragging" Value="True">
-                                    <Setter TargetName="Bd" Property="Background" Value="#8AB4F8" />
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Thumb.Template>
-                </Thumb>
-            </Grid>
+            <!-- Inner Side Arrow Handle (Right when docked Left, Left when docked Right) -->
+            <Thumb x:Name="SideResizeThumb"
+                   HorizontalAlignment="Right"
+                   VerticalAlignment="Center"
+                   Margin="6,0"
+                   Cursor="SizeWE"
+                   DragDelta="SideResizeThumb_DragDelta"
+                   DragCompleted="AnyResizeThumb_DragCompleted">
+                <Thumb.Template>
+                    <ControlTemplate TargetType="Thumb">
+                        <Border x:Name="Bd" Background="#2D2E30" BorderBrush="#8AB4F8" BorderThickness="1" CornerRadius="10" Padding="5,10">
+                            <TextBlock Text="↔" Foreground="#8AB4F8" FontSize="13" FontWeight="Bold" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#3C4043" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Thumb.Template>
+            </Thumb>
         </Grid>
     </Grid>
 </Window>
