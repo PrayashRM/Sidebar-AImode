@@ -25,10 +25,12 @@ public partial class MainWindow : Window
     private bool _isResizing;
     private bool _isAnimating;
     private bool _isClosing;
+    private bool _allowClose;
     private string _pendingDockSide = "left";
     private string? _lastKnownUrl;
 
     public event Action? SettingsChanged;
+    public event Action<string>? HotkeyConflictDetected;
 
     public MainWindow()
     {
@@ -100,6 +102,7 @@ public partial class MainWindow : Window
             await WebView.EnsureCoreWebView2Async(env);
 
             var core = WebView.CoreWebView2;
+            core.Profile.PreferredColorScheme = CoreWebView2PreferredColorScheme.Dark;
             core.Settings.UserAgent = UserAgent;
             core.Settings.IsStatusBarEnabled = false;
             core.Settings.AreDefaultContextMenusEnabled = true;
@@ -185,11 +188,25 @@ public partial class MainWindow : Window
         Win32Helper.UnregisterHotKey(_hwnd, Win32Helper.HOTKEY_TOGGLE_ID);
         Win32Helper.UnregisterHotKey(_hwnd, Win32Helper.HOTKEY_PIN_ID);
 
+        var conflicts = new List<string>();
         if (Win32Helper.TryParseHotkey(SettingsManager.Current.ToggleHotkey, out uint modT, out uint vkT))
-            Win32Helper.RegisterHotKey(_hwnd, Win32Helper.HOTKEY_TOGGLE_ID, modT, vkT);
+        {
+            if (!Win32Helper.RegisterHotKey(_hwnd, Win32Helper.HOTKEY_TOGGLE_ID, modT, vkT))
+                conflicts.Add(SettingsManager.Current.ToggleHotkey);
+        }
 
         if (Win32Helper.TryParseHotkey(SettingsManager.Current.PinHotkey, out uint modP, out uint vkP))
-            Win32Helper.RegisterHotKey(_hwnd, Win32Helper.HOTKEY_PIN_ID, modP, vkP);
+        {
+            if (!Win32Helper.RegisterHotKey(_hwnd, Win32Helper.HOTKEY_PIN_ID, modP, vkP))
+                conflicts.Add(SettingsManager.Current.PinHotkey);
+        }
+
+        if (conflicts.Count > 0)
+        {
+            HotkeyConflictDetected?.Invoke(
+                $"Shortcut '{string.Join(", ", conflicts)}' is already in use by another app. You can change it in Settings."
+            );
+        }
     }
 
     public void ToggleSidebar()
@@ -609,8 +626,21 @@ public partial class MainWindow : Window
         SettingsManager.Save(updated);
     }
 
+    public void ForceClose()
+    {
+        _allowClose = true;
+        Close();
+    }
+
     private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        if (!_allowClose)
+        {
+            e.Cancel = true;
+            HideSidebar();
+            return;
+        }
+
         _isClosing = true;
         SettingsManager.SaveLastUrl(_lastKnownUrl);
         _edgeTrigger.Stop();

@@ -60,6 +60,10 @@ public partial class App : System.Windows.Application
             if (_autoHideMenuItem is not null)
                 _autoHideMenuItem.Checked = SettingsManager.Current.AutoHideEnabled;
         };
+        _mainWindow.HotkeyConflictDetected += msg =>
+        {
+            _trayIcon?.ShowBalloonTip(3500, "Google AI Mode Sidebar", msg, ToolTipIcon.Warning);
+        };
 
         InitializeTrayIcon();
 
@@ -125,7 +129,7 @@ public partial class App : System.Windows.Application
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
         }
-        _mainWindow?.Close();
+        _mainWindow?.ForceClose();
         _showEvent?.Dispose();
         _singleInstanceMutex?.Dispose();
         Shutdown();
