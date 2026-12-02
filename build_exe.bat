@@ -15,8 +15,8 @@ if %errorlevel%==0 (
     exit /b 1
 )
 
-echo Publishing GoogleAISidebar (Release, win-x64)...
-"%DOTNET_EXE%" publish GoogleAISidebar\GoogleAISidebar.csproj -c Release -r win-x64 --self-contained false
+echo Publishing GoogleAISidebar (Release, win-x64, self-contained)...
+"%DOTNET_EXE%" publish GoogleAISidebar\GoogleAISidebar.csproj -c Release -r win-x64 --self-contained true
 if errorlevel 1 (
     echo Build FAILED!
     exit /b 1
