@@ -135,6 +135,15 @@ public static class Win32Helper
             _previousForegroundHwnd = fg;
     }
 
+    public static void RaiseTopmostNoActivate(IntPtr sidebarHandle)
+    {
+        if (sidebarHandle == IntPtr.Zero)
+            return;
+        ShowWindow(sidebarHandle, SW_RESTORE);
+        SetWindowPos(sidebarHandle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(sidebarHandle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
     public static void ForceToFront(IntPtr sidebarHandle)
     {
         if (sidebarHandle == IntPtr.Zero)

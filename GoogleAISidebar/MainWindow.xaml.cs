@@ -44,6 +44,7 @@ public partial class MainWindow : Window
 
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
+        WebView.GotFocus += (_, _) => _edgeTrigger.NotifyInteracted();
         PreviewMouseDown += (_, _) => _edgeTrigger.NotifyInteracted();
         PreviewKeyDown += (_, args) =>
         {
@@ -51,6 +52,11 @@ public partial class MainWindow : Window
             if (_isResizing && (args.Key == System.Windows.Input.Key.Escape || args.Key == System.Windows.Input.Key.Enter))
             {
                 ExitResizeMode();
+                args.Handled = true;
+            }
+            else if (SettingsDrawer.Visibility == Visibility.Visible && args.Key == System.Windows.Input.Key.Escape)
+            {
+                CloseSettings();
                 args.Handled = true;
             }
         };
@@ -222,8 +228,15 @@ public partial class MainWindow : Window
         Topmost = true;
         Show();
         Win32Helper.ApplyToolWindowAndDarkStyle(this);
-        Win32Helper.ForceToFront(_hwnd);
-        Activate();
+        if (byHover)
+        {
+            Win32Helper.RaiseTopmostNoActivate(_hwnd);
+        }
+        else
+        {
+            Win32Helper.ForceToFront(_hwnd);
+            Activate();
+        }
         _edgeTrigger.NotifyShown(interacted: !byHover);
 
         _isAnimating = true;
@@ -236,9 +249,15 @@ public partial class MainWindow : Window
             _isAnimating = false;
             Left = target.Left;
             Topmost = true;
-            Win32Helper.ForceToFront(_hwnd);
-            if (!byHover)
+            if (byHover)
+            {
+                Win32Helper.RaiseTopmostNoActivate(_hwnd);
+            }
+            else
+            {
+                Win32Helper.ForceToFront(_hwnd);
                 await FocusPromptInputAsync();
+            }
         };
         BeginAnimation(LeftProperty, anim);
     }
@@ -327,7 +346,15 @@ public partial class MainWindow : Window
         if (!IsVisible)
             ShowSidebar(byHover: false);
         PopulateSettingsForm(SettingsManager.Current);
+        WebView.Visibility = Visibility.Hidden;
         SettingsDrawer.Visibility = Visibility.Visible;
+    }
+
+    private void CloseSettings()
+    {
+        SettingsDrawer.Visibility = Visibility.Collapsed;
+        if (!_isResizing)
+            WebView.Visibility = Visibility.Visible;
     }
 
     public void ApplyDockedBounds()
@@ -414,13 +441,12 @@ public partial class MainWindow : Window
     private void SettingsButton_Click(object sender, RoutedEventArgs e)
     {
         if (SettingsDrawer.Visibility == Visibility.Visible)
-            SettingsDrawer.Visibility = Visibility.Collapsed;
+            CloseSettings();
         else
             OpenSettings();
     }
 
-    private void CloseSettingsButton_Click(object sender, RoutedEventArgs e) =>
-        SettingsDrawer.Visibility = Visibility.Collapsed;
+    private void CloseSettingsButton_Click(object sender, RoutedEventArgs e) => CloseSettings();
 
     private void DockLeftBtn_Click(object sender, RoutedEventArgs e)
     {
@@ -480,7 +506,7 @@ public partial class MainWindow : Window
         SyncResizeHandleSide();
         UpdatePinVisual();
         SettingsChanged?.Invoke();
-        SettingsDrawer.Visibility = Visibility.Collapsed;
+        CloseSettings();
     }
 
     private void ResetSettingsButton_Click(object sender, RoutedEventArgs e)
